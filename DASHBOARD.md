@@ -1,30 +1,30 @@
-# 美股 7 指标三层监控看板（近 6 个月）
+# US Market Fragility Monitor (Rolling 6 Months)
 
-> 最后更新：`2026-12-08 13:33 UTC` | 最新交易日：`2026-12-08` | 标普 500：`N/A`
+> Last Updated: `2026-12-08 13:50 UTC` | Latest Trading Day: `2026-12-07` | S&P 500: `7222.54`
 
-## 一、最新指标状态快照
+## 1. Latest Indicator Snapshot
 
-| 层级 | 指标名称 | 最新读数 | 状态灯 |
+| Layer | Indicator | Latest Reading | Status |
 | :--- | :--- | :--- | :--- |
-| 一层：宏观定性 | 高收益债利差 (HY OAS) | N/A | ⚪ 暂无数据 |
-| 一层：宏观定性 | 10 年期实际利率 (10Y TIPS) | N/A | ⚪ 暂无数据 |
-| 二层：周度赔率 | CFTC 资管机构 52 周分位 | 30.0 (净头寸 931356) | 🟢 合理空间 |
-| 二层：周度赔率 | CFTC 杠杆基金 52 周分位 | 94.4 (净头寸 -248360) | 🔴 空头极轻/脆弱 |
-| 二层：周度赔率 | AAII 散户多空差 (Bull-Bear) | 0.08% (多 0.4% / 空 0.3%) | ⚪ 中性 |
-| 三层：日度扳机 | VIX / VIX3M 期限结构 | N/A (VIX 22.24 / VIX3M N/A) | ⚪ 暂无数据 |
-| 三层：日度扳机 | CBOE SKEW (偏度指数) | N/A | ⚪ 暂无数据 |
-| 三层：日度扳机 | 股票 Put/Call 5 日均线 (CPC) | 0.732 (当日 0.65) | ⚪ 正常 |
+| Layer 1: Macro Regime | High Yield Credit Spread (HY OAS) | N/A | ⚪ N/A |
+| Layer 1: Macro Regime | 10-Year Real Yield (10Y TIPS) | 2.89% | 🔴 High Yield Pressure |
+| Layer 2: Weekly Odds | CFTC Asset Mgr 52W COT Index | 30.0 (Net 931356) | 🟢 Room to Add |
+| Layer 2: Weekly Odds | CFTC Leveraged Fund 52W COT Index | 94.4 (Net -248360) | 🔴 Light Shorts / Fragile |
+| Layer 2: Weekly Odds | AAII Retail Bull-Bear Spread | 8.06% (Bull 42.7% / Bear 34.7%) | ⚪ Neutral |
+| Layer 3: Daily Triggers | VIX / VIX3M Term Structure | 0.977 (VIX 23.26 / VIX3M 23.80) | 🟠 Near Inversion |
+| Layer 3: Daily Triggers | CBOE SKEW Index | 146.93 | 🟠 Elevated Warning |
+| Layer 3: Daily Triggers | Equity Put/Call 5D MA (CPC) | 0.732 (Daily 0.65) | ⚪ Normal |
 
-## 二、近 6 个月核心走势图
+## 2. Rolling 6-Month Chart
 
 ![6-Month Dashboard](charts/dashboard_6m.png)
 
-## 三、最近 5 个交易日明细
+## 3. Last 5 Trading Days
 
-| 日期 | 标普500 | VIX | VIX/VIX3M | SKEW | CPC | HY OAS | 10Y TIPS |
+| Date | S&P 500 | VIX | VIX/VIX3M | SKEW | CPC | HY OAS | 10Y TIPS |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 2026-12-08 | N/A | 22.24 | N/A | N/A | 0.65 | N/A | N/A |
-| 2026-12-07 | 7222.54 | 23.26 | 0.977 | 146.93 | 0.65 | N/A | N/A |
-| 2026-12-04 | 7297.07 | 21.67 | 0.961 | 152.23 | 0.65 | N/A | N/A |
-| 2026-12-03 | 7405.98 | 18.46 | 0.909 | 155.07 | 0.65 | N/A | N/A |
-| 2026-12-02 | 7401.26 | 18.38 | 0.908 | 152.80 | 0.65 | N/A | N/A |
+| 2026-12-07 | 7222.54 | 23.26 | 0.977 | 146.93 | 0.65 | N/A | 2.89% |
+| 2026-12-04 | 7297.07 | 21.67 | 0.961 | 152.23 | 0.65 | N/A | 2.90% |
+| 2026-12-03 | 7405.98 | 18.46 | 0.909 | 155.07 | 0.65 | N/A | 2.95% |
+| 2026-12-02 | 7401.26 | 18.38 | 0.908 | 152.80 | 0.65 | N/A | 2.91% |
+| 2026-12-01 | 7404.20 | 19.26 | 0.927 | 152.58 | 0.65 | N/A | 2.88% |
