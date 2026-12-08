@@ -340,12 +340,16 @@ def main():
     print("5/5 拉取 AAII 散户情绪调查...")
     df_aaii = fetch_aaii_sentiment()
 
-    # 以美股交易日为主轴合并，低频/滞后指标向前填充（merge_asof）
-    merged = df_mkt.sort_values("date")
+    # 以美股交易日为主轴合并，统一日期精度避免 Pandas merge_asof 报错
+    merged = df_mkt.sort_values("date").copy()
+    merged["date"] = pd.to_datetime(merged["date"]).dt.tz_localize(None).astype("datetime64[ns]")
+
     for sub in [df_hy, df_tips, df_cftc, df_cpc, df_aaii]:
         if not sub.empty:
+            sub = sub.sort_values("date").copy()
+            sub["date"] = pd.to_datetime(sub["date"]).dt.tz_localize(None).astype("datetime64[ns]")
             merged = pd.merge_asof(
-                merged, sub.sort_values("date"), on="date", direction="backward"
+                merged, sub, on="date", direction="backward"
             )
         else:
             for col in sub.columns:
