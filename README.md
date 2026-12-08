@@ -1,4 +1,56 @@
-\# US Market 7-Indicator Monitor（美股三层市场风险与拐点监控框架）
+# US Market Fragility Monitor
+
+Tracks US market stress resilience and structural imbalances—measuring how fragile valuations are under high real yields, how fragile tail risk becomes when SKEW breaks above 150, and how fragile positioning gets when leveraged fund shorts are unusually light. It stays quiet in normal regimes and only flags asymmetric risk or reward at historical extremes.
+
+This repository automatically fetches free, publicly available data every trading day to track **7 core macro, positioning, sentiment, and options volatility indicators** over a rolling **6-month** window, generating updated charts and a daily health check dashboard ([DASHBOARD.md](DASHBOARD.md)).
+
+## Design Philosophy: Three-Layer Decision Funnel
+
+Relying solely on lagging positioning or sentiment indicators often leads to catching falling knives during bear market rallies, while relying solely on options volatility can fail during slow, grinding sell-offs. This framework organizes all 7 indicators into three sequential layers to filter out market noise:
+
+1. **Layer 1 (Macro Regime):** Determines whether a pullback is driven by high real yields compressing valuations or by credit stress and recession risk—guiding whether to treat dips as tactical bounces or longer-term buying opportunities.
+2. **Layer 2 (Weekly Odds & Positioning):** Gauges institutional crowding, retail sentiment extremes, and dry powder. Only actionable at historical extremes (below the 10th or above the 90th percentile); ignored in neutral zones.
+3. **Layer 3 (Daily Triggers):** Captures options tail-risk hedging and acute liquidity panic, used alongside price-action confirmation to time entries and risk management.
+
+---
+
+## Indicator Methodology & Monitoring Guide
+
+### Layer 1: Macro & Credit Filters (Daily)
+
+| Indicator | Source & Ticker | Calculation | Monitoring Focus & Thresholds |
+| :--- | :--- | :--- | :--- |
+| **1. US High Yield Credit Spread (HY OAS)** | FRED `BAMLH0A0HYM2` | Option-Adjusted Spread (%) between US high-yield corporate bonds and maturity-matched US Treasuries | **Tracks corporate default and recession risk (earnings/numerator side).**<br>• Above **4.5%–5.0%** and widening: Credit alert; beware of bear market dead-cat bounces.<br>• New equity lows without new spread highs: Bullish credit divergence signaling a durable bottom. |
+| **2. 10-Year Real Yield (10Y TIPS)** | FRED `DFII10` | Market yield on 10-Year US Treasury Inflation-Protected Securities (%) | **Tracks risk-free real cost of capital and valuation pressure (discount rate/denominator side).**<br>• Rising channel above **2.5%**: Heavy valuation headwind for long-duration tech/growth equities.<br>• Topping out or breaking below its 20/50-day MA: Valuation pressure easing. |
+
+### Layer 2: Institutional Positioning & Retail Sentiment (Weekly)
+
+| Indicator | Source & Ticker | Calculation | Monitoring Focus & Thresholds |
+| :--- | :--- | :--- | :--- |
+| **3. CFTC S&P 500 Futures Positioning** | CFTC TFF Report `13874A` (Released Fridays) | Calculates net positions (`Long - Short`) for **Asset Managers** and **Leveraged Funds**, then computes the 52-week COT Index:<br>`(Current Net - 52W Low) / (52W High - 52W Low) × 100` | **Tracks institutional crowding and potential buying firepower.**<br>• **Above 90**: Extremely crowded longs or unusually light shorts; fragile to negative catalysts.<br>• **Below 10**: Washed-out positioning with ample dry powder; ripe for short squeezes or rebounds. |
+| **4. AAII Investor Sentiment Survey** | AAII Weekly Survey (Released Thursdays) | `Bull-Bear Spread = Bullish (%) - Bearish (%)` | **Contrarian retail sentiment thermometer.**<br>• Bullish **> 50%** or Spread **> +25%**: Frothy/overheated sentiment.<br>• Bearish **> 50%** or Spread **< -20%**: Extreme pessimism; selling exhaustion nearing. |
+
+### Layer 3: Options Volatility & Tail Risk (Daily)
+
+| Indicator | Source & Ticker | Calculation | Monitoring Focus & Thresholds |
+| :--- | :--- | :--- | :--- |
+| **5. VIX / VIX3M Term Structure** | Yahoo Finance `^VIX` / `^VIX3M` | `30-Day Implied Volatility (VIX) ÷ 3-Month Implied Volatility (VIX3M)` | **Core daily panic and inflection-point gauge.**<br>• **Below 0.82**: Extreme complacency.<br>• **Above 1.00 (Inversion)**: Acute liquidity panic and forced de-risking.<br>• **Reverting back below 1.00 after inversion**: Key right-side confirmation window for short-term bottoms. |
+| **6. CBOE SKEW Index** | Yahoo Finance `^SKEW` | Measures implied volatility premium of deep out-of-the-money (OTM) S&P 500 puts relative to OTM calls | **Detects "underwater currents" beneath calm surfaces.**<br>• Sustained **above 145–150** (especially while equities chop sideways and VIX stays muted): Institutions aggressively buying crash protection; near-term pullback warning.<br>• Dropping **below 115–120**: Tail-risk hedging demand washed out. |
+| **7. CBOE Equity Put/Call Ratio (CPC)** | CBOE Official `equitypc.csv` | Single-stock put volume ÷ call volume, tracked via **5-day and 10-day moving averages** | **Cross-checks short-term options capitulation.**<br>• 5-day MA **below 0.55**: Excessive call chasing; fragile tape.<br>• 5-day MA **above 0.85–0.90**: Panic put buying at extremes; capitulation signal. |
+
+---
+
+## Quick Start & Deployment
+
+1. Create a new GitHub repository (Public or Private) and upload or `git push` all project files to the `main` branch.
+2. Navigate to **Settings → Actions → General → Workflow permissions**, select **Read and write permissions**, and click **Save** (required for GitHub Actions to commit daily updates).
+3. Go to the **Actions** tab, select `Daily US Market Indicators Update`, and click **Run workflow** to trigger the initial 6-month backfill, chart generation, and `DASHBOARD.md` creation.
+4. Going forward, the workflow runs automatically after US market close every weekday (`23:00 UTC`).
+
+## Notes & Data Caveats
+
+* **Scraping Resilience:** AAII and CBOE static data endpoints occasionally throttle cloud runner IPs. The script includes built-in fault tolerance—if a single source fails, the remaining indicators will still update normally and log a `[WARN]` message.
+* **Frequency Alignment:** Weekly datasets (CFTC and AAII) are aligned to daily trading dates using backward fill (`merge_asof`) solely for unified charting and CSV output; filled values do not indicate new mid-week releases.\# US Market 7-Indicator Monitor（美股三层市场风险与拐点监控框架）
 
 
 
