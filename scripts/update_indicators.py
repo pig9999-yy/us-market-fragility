@@ -212,4 +212,219 @@ def fetch_aaii_sentiment() -> pd.DataFrame:
         df = df.dropna(subset=["date", "aaii_bull", "aaii_bear"])
         df = df[df["aaii_bull"].between(0, 100) & df["aaii_bear"].between(0, 100)]
         df = normalize_dates(df)
-        df["aaii_spread"] = (df
+        df["aaii_spread"] = (df["aaii_bull"] - df["aaii_bear"]).round(2)
+        return df[["date", "aaii_bull", "aaii_bear", "aaii_spread"]]
+    except Exception as exc:
+        print(f"[WARN] AAII Sentiment fetch failed: {exc}")
+        return pd.DataFrame(columns=["date", "aaii_bull", "aaii_bear", "aaii_spread"])
+
+
+def get_status(metric: str, val: float) -> str:
+    """Return traffic-light status badge based on framework thresholds."""
+    if pd.isna(val):
+        return "⚪ N/A"
+    if metric == "hy_oas":
+        if val >= 5.0:
+            return "🔴 Credit Stress"
+        if val >= 4.5:
+            return "🟠 Elevated Watch"
+        return "🟢 Safe"
+    if metric == "tips_10y":
+        if val >= 2.5:
+            return "🔴 High Yield Pressure"
+        if val >= 2.0:
+            return "🟡 Moderate Headwind"
+        return "🟢 Benign"
+    if metric == "cot_am":
+        if val >= 90:
+            return "🔴 Extremely Crowded"
+        if val <= 10:
+            return "🟢 Washed Out / Ample Dry Powder"
+        return "🟢 Room to Add" if val < 40 else "⚪ Neutral"
+    if metric == "cot_lev":
+        if val >= 90:
+            return "🔴 Light Shorts / Fragile"
+        if val <= 10:
+            return "🟢 Crowded Shorts / Squeeze Risk"
+        return "⚪ Neutral"
+    if metric == "aaii_spread":
+        if val >= 25:
+            return "🔴 Frothy / Overheated"
+        if val <= -20:
+            return "🟢 Extreme Pessimism"
+        return "⚪ Neutral"
+    if metric == "vix_vix3m":
+        if val >= 1.0:
+            return "🔴 Inverted (Panic)"
+        if val >= 0.95:
+            return "🟠 Near Inversion"
+        if val <= 0.82:
+            return "🟡 Extreme Complacency"
+        return "🟢 Normal"
+    if metric == "skew":
+        if val >= 150:
+            return "🔴 Heavy Tail Hedging"
+        if val >= 145:
+            return "🟠 Elevated Warning"
+        if val <= 120:
+            return "🟢 Tail Risk Cleared"
+        return "⚪ Normal"
+    if metric == "cpc_ma5":
+        if val >= 0.85:
+            return "🟢 Capitulation Zone"
+        if val <= 0.55:
+            return "🟡 Call Chasing / Fragile"
+        return "⚪ Normal"
+    return "⚪ Neutral"
+
+
+def plot_dashboard(df_6m: pd.DataFrame) -> None:
+    """Generate 4-panel rolling 6-month chart."""
+    fig, axes = plt.subplots(4, 1, figsize=(12, 13), sharex=True)
+    plt.style.use("seaborn-v0_8-whitegrid")
+
+    # Panel 1: S&P 500 + VIX/VIX3M
+    ax1 = axes[0]
+    ax1.plot(df_6m["date"], df_6m["sp500"], color="#1f77b4", lw=1.8, label="S&P 500")
+    ax1.set_ylabel("S&P 500", color="#1f77b4")
+    ax1_r = ax1.twinx()
+    ax1_r.plot(df_6m["date"], df_6m["vix_vix3m"], color="#d62728", lw=1.3, alpha=0.85, label="VIX/VIX3M")
+    ax1_r.axhline(1.0, color="#d62728", ls="--", lw=1, alpha=0.6)
+    ax1_r.set_ylabel("VIX / VIX3M", color="#d62728")
+    ax1.set_title("US Market Fragility Monitor (Rolling 6 Months)", fontsize=13, fontweight="bold")
+
+    # Panel 2: Macro Filters (HY OAS & 10Y Real Yield)
+    ax2 = axes[1]
+    if df_6m["hy_oas"].notna().any():
+        ax2.plot(df_6m["date"], df_6m["hy_oas"], color="#2ca02c", lw=1.6, label="HY OAS (%)")
+        ax2.axhline(4.5, color="#2ca02c", ls="--", lw=1, alpha=0.5)
+    ax2.set_ylabel("HY OAS (%)", color="#2ca02c")
+    ax2_r = ax2.twinx()
+    if df_6m["tips_10y"].notna().any():
+        ax2_r.plot(df_6m["date"], df_6m["tips_10y"], color="#ff7f0e", lw=1.6, label="10Y Real Yield (%)")
+    ax2_r.set_ylabel("10Y TIPS (%)", color="#ff7f0e")
+
+    # Panel 3: Weekly Positioning & Sentiment (CFTC COT 52W & AAII Spread)
+    ax3 = axes[2]
+    ax3.plot(df_6m["date"], df_6m["cftc_asset_mgr_cot52"], color="#17becf", lw=1.5, label="CFTC Asset Mgr 52W %")
+    ax3.plot(df_6m["date"], df_6m["cftc_lev_fund_cot52"], color="#9467bd", lw=1.5, label="CFTC Lev Fund 52W %")
+    ax3.axhline(90, color="red", ls=":", lw=1)
+    ax3.axhline(10, color="green", ls=":", lw=1)
+    ax3.set_ylabel("COT 52W Index")
+    ax3.legend(loc="upper left", fontsize=8)
+    if df_6m["aaii_spread"].notna().any():
+        ax3_r = ax3.twinx()
+        ax3_r.plot(df_6m["date"], df_6m["aaii_spread"], color="#8c564b", lw=1.2, alpha=0.8, label="AAII Spread (%)")
+        ax3_r.set_ylabel("AAII Bull-Bear (%)", color="#8c564b")
+
+    # Panel 4: Options Tail Risk & Crowding (SKEW & CPC 5D MA)
+    ax4 = axes[3]
+    if df_6m["skew"].notna().any():
+        ax4.plot(df_6m["date"], df_6m["skew"], color="#e377c2", lw=1.5, label="CBOE SKEW")
+        ax4.axhline(150, color="#e377c2", ls="--", lw=1, alpha=0.6)
+    ax4.set_ylabel("SKEW", color="#e377c2")
+    if df_6m["cpc_ma5"].notna().any():
+        ax4_r = ax4.twinx()
+        ax4_r.plot(df_6m["date"], df_6m["cpc_ma5"], color="#333333", lw=1.4, label="CPC 5D MA")
+        ax4_r.axhline(0.85, color="green", ls=":", lw=1)
+        ax4_r.axhline(0.55, color="orange", ls=":", lw=1)
+        ax4_r.set_ylabel("CPC 5D MA", color="#333333")
+
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    fig.tight_layout()
+    fig.savefig("charts/dashboard_6m.png", dpi=150)
+    plt.close(fig)
+
+
+def generate_dashboard_md(df_6m: pd.DataFrame) -> None:
+    """Generate English daily Markdown dashboard."""
+    latest = df_6m.iloc[-1]
+    updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    def fmt(val, suffix="", decimals=2):
+        return "N/A" if pd.isna(val) else f"{val:.{decimals}f}{suffix}"
+
+    lines = [
+        "# US Market Fragility Monitor (Rolling 6 Months)",
+        "",
+        f"> Last Updated: `{updated_utc}` | Latest Trading Day: `{latest['date'].strftime('%Y-%m-%d')}` | S&P 500: `{fmt(latest['sp500'])}`",
+        "",
+        "## 1. Latest Indicator Snapshot",
+        "",
+        "| Layer | Indicator | Latest Reading | Status |",
+        "| :--- | :--- | :--- | :--- |",
+        f"| Layer 1: Macro Regime | High Yield Credit Spread (HY OAS) | {fmt(latest['hy_oas'], '%')} | {get_status('hy_oas', latest['hy_oas'])} |",
+        f"| Layer 1: Macro Regime | 10-Year Real Yield (10Y TIPS) | {fmt(latest['tips_10y'], '%')} | {get_status('tips_10y', latest['tips_10y'])} |",
+        f"| Layer 2: Weekly Odds | CFTC Asset Mgr 52W COT Index | {fmt(latest['cftc_asset_mgr_cot52'], '', 1)} (Net {fmt(latest['cftc_asset_mgr_net'], '', 0)}) | {get_status('cot_am', latest['cftc_asset_mgr_cot52'])} |",
+        f"| Layer 2: Weekly Odds | CFTC Leveraged Fund 52W COT Index | {fmt(latest['cftc_lev_fund_cot52'], '', 1)} (Net {fmt(latest['cftc_lev_fund_net'], '', 0)}) | {get_status('cot_lev', latest['cftc_lev_fund_cot52'])} |",
+        f"| Layer 2: Weekly Odds | AAII Retail Bull-Bear Spread | {fmt(latest['aaii_spread'], '%')} (Bull {fmt(latest['aaii_bull'], '%', 1)} / Bear {fmt(latest['aaii_bear'], '%', 1)}) | {get_status('aaii_spread', latest['aaii_spread'])} |",
+        f"| Layer 3: Daily Triggers | VIX / VIX3M Term Structure | {fmt(latest['vix_vix3m'], '', 3)} (VIX {fmt(latest['vix'])} / VIX3M {fmt(latest['vix3m'])}) | {get_status('vix_vix3m', latest['vix_vix3m'])} |",
+        f"| Layer 3: Daily Triggers | CBOE SKEW Index | {fmt(latest['skew'])} | {get_status('skew', latest['skew'])} |",
+        f"| Layer 3: Daily Triggers | Equity Put/Call 5D MA (CPC) | {fmt(latest['cpc_ma5'], '', 3)} (Daily {fmt(latest['cpc'], '', 2)}) | {get_status('cpc_ma5', latest['cpc_ma5'])} |",
+        "",
+        "## 2. Rolling 6-Month Chart",
+        "",
+        "![6-Month Dashboard](charts/dashboard_6m.png)",
+        "",
+        "## 3. Last 5 Trading Days",
+        "",
+        "| Date | S&P 500 | VIX | VIX/VIX3M | SKEW | CPC | HY OAS | 10Y TIPS |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+    ]
+
+    for _, row in df_6m.tail(5).iloc[::-1].iterrows():
+        lines.append(
+            f"| {row['date'].strftime('%Y-%m-%d')} | {fmt(row['sp500'])} | {fmt(row['vix'])} | "
+            f"{fmt(row['vix_vix3m'], '', 3)} | {fmt(row['skew'])} | {fmt(row['cpc'], '', 2)} | "
+            f"{fmt(row['hy_oas'], '%')} | {fmt(row['tips_10y'], '%')} |"
+        )
+
+    with open("DASHBOARD.md", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def main():
+    today = datetime.now(timezone.utc).date()
+    fetch_start = (today - timedelta(days=550)).strftime("%Y-%m-%d")
+    six_months_ago = pd.Timestamp(today - timedelta(days=183))
+
+    print("1/5 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
+    df_mkt = fetch_market_and_vol(fetch_start)
+
+    print("2/5 Fetching Macro Data (HY OAS, 10Y TIPS)...")
+    df_hy = fetch_fred_series("BAMLH0A0HYM2", "hy_oas", fetch_start)
+    df_tips = fetch_fred_series("DFII10", "tips_10y", fetch_start)
+    if df_tips.empty:
+        print("    Falling back to US Treasury official CSV for 10Y TIPS...")
+        df_tips = fetch_treasury_tips10()
+
+    print("3/5 Fetching CFTC S&P 500 Futures Positioning...")
+    df_cftc = fetch_cftc_sp500()
+
+    print("4/5 Fetching CBOE Equity Put/Call Ratio (CPC)...")
+    df_cpc = fetch_cboe_cpc()
+
+    print("5/5 Fetching AAII Retail Sentiment...")
+    df_aaii = fetch_aaii_sentiment()
+
+    # Merge onto S&P 500 trading calendar
+    merged = normalize_dates(df_mkt)
+    for sub in [df_hy, df_tips, df_cftc, df_cpc, df_aaii]:
+        if not sub.empty:
+            merged = pd.merge_asof(merged, normalize_dates(sub), on="date", direction="backward")
+        else:
+            for col in sub.columns:
+                if col != "date":
+                    merged[col] = np.nan
+
+    df_6m = merged[merged["date"] >= six_months_ago].copy().reset_index(drop=True)
+    df_6m.to_csv("data/market_indicators_6m.csv", index=False)
+
+    print("Generating 6-month chart and English DASHBOARD.md...")
+    plot_dashboard(df_6m)
+    generate_dashboard_md(df_6m)
+    print(f"Done! Exported {len(df_6m)} trading days.")
+
+
+if __name__ == "__main__":
+    main()
