@@ -1,5 +1,6 @@
 import io
 import os
+import time
 from datetime import datetime, timedelta, timezone
 import requests
 import numpy as np
@@ -19,16 +20,24 @@ os.makedirs("data", exist_ok=True)
 os.makedirs("charts", exist_ok=True)
 
 
-def fetch_fred_series(series_id: str, col_name: str) -> pd.DataFrame:
-    """从 FRED 免费 CSV 接口拉取日度宏观数据（无需 API Key）"""
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}"
-    resp = requests.get(url, headers=HEADERS, timeout=30)
-    resp.raise_for_status()
-    df = pd.read_csv(io.StringIO(resp.text))
-    date_col = df.columns[0]
-    df[date_col] = pd.to_datetime(df[date_col])
-    df[col_name] = pd.to_numeric(df[series_id], errors="coerce")
-    return df[[date_col, col_name]].rename(columns={date_col: "date"}).dropna()
+def fetch_fred_series(series_id: str, col_name: str, start_date: str) -> pd.DataFrame:
+    """从 FRED 免费 CSV 接口拉取指定起始日期后的日度宏观数据（带重试与容错）"""
+    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start_date}"
+    for attempt in range(1, 4):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=60)
+            resp.raise_for_status()
+            df = pd.read_csv(io.StringIO(resp.text))
+            date_col = df.columns[0]
+            df[date_col] = pd.to_datetime(df[date_col])
+            df[col_name] = pd.to_numeric(df[series_id], errors="coerce")
+            return df[[date_col, col_name]].rename(columns={date_col: "date"}).dropna()
+        except Exception as exc:
+            print(f"[WARN] FRED {series_id} 第 {attempt}/3 次拉取失败: {exc}")
+            if attempt < 3:
+                time.sleep(5 * attempt)
+    print(f"[WARN] FRED {series_id} 连续失败，本次跳过该指标")
+    return pd.DataFrame(columns=["date", col_name])
 
 
 def fetch_yahoo_market(start_date: str) -> pd.DataFrame:
@@ -319,8 +328,8 @@ def main():
     df_mkt = fetch_yahoo_market(fetch_start)
 
     print("2/5 拉取 FRED 宏观数据 (HY OAS, 10Y TIPS)...")
-    df_hy = fetch_fred_series("BAMLH0A0HYM2", "hy_oas")
-    df_tips = fetch_fred_series("DFII10", "tips_10y")
+    df_hy = fetch_fred_series("BAMLH0A0HYM2", "hy_oas", fetch_start)
+    df_tips = fetch_fred_series("DFII10", "tips_10y", fetch_start)
 
     print("3/5 拉取 CFTC 标普500期货持仓...")
     df_cftc = fetch_cftc_sp500()
