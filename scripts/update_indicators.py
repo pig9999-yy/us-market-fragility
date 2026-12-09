@@ -336,31 +336,79 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
     plt.close(fig)
 
 
-def generate_dashboard_md(df_6m: pd.DataFrame) -> None:
-    """Generate English daily Markdown dashboard."""
+def calc_changes(df: pd.DataFrame, col: str, is_weekly: bool = False) -> tuple:
+    """Compute (1D change, 1W change) from each indicator's native series."""
+    if df.empty or col not in df.columns:
+        return (np.nan, np.nan)
+    s = df[col].dropna().reset_index(drop=True)
+    if len(s) < 2:
+        return (np.nan, np.nan)
+    if is_weekly:
+        return (np.nan, s.iloc[-1] - s.iloc[-2])
+    chg_1d = s.iloc[-1] - s.iloc[-2]
+    chg_1w = s.iloc[-1] - s.iloc[-6] if len(s) >= 6 else np.nan
+    return (chg_1d, chg_1w)
+
+
+def calc_pct_changes(df: pd.DataFrame, col: str) -> tuple:
+    """Compute (1D %, 1W %) percentage return for S&P 500."""
+    if df.empty or col not in df.columns:
+        return (np.nan, np.nan)
+    s = df[col].dropna().reset_index(drop=True)
+    if len(s) < 2:
+        return (np.nan, np.nan)
+    pct_1d = (s.iloc[-1] / s.iloc[-2] - 1.0) * 100.0
+    pct_1w = (s.iloc[-1] / s.iloc[-6] - 1.0) * 100.0 if len(s) >= 6 else np.nan
+    return (pct_1d, pct_1w)
+
+
+def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict) -> None:
+    """Generate English daily Markdown dashboard with 1D and 1W changes."""
     latest = df_6m.iloc[-1]
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
     def fmt(val, suffix="", decimals=2):
         return "N/A" if pd.isna(val) else f"{val:.{decimals}f}{suffix}"
 
+    def fmt_chg(val, suffix="", decimals=2, scale=1.0):
+        if pd.isna(val):
+            return "—"
+        v = val * scale
+        sign = "+" if v > 0 else ""
+        return f"{sign}{v:.{decimals}f}{suffix}"
+
+    spx_1d, spx_1w = changes["sp500"]
+    hy_1d, hy_1w = changes["hy_oas"]
+    tips_1d, tips_1w = changes["tips_10y"]
+    am_1d, am_1w = changes["cftc_am"]
+    lev_1d, lev_1w = changes["cftc_lev"]
+    aaii_1d, aaii_1w = changes["aaii"]
+    vixr_1d, vixr_1w = changes["vix_vix3m"]
+    skew_1d, skew_1w = changes["skew"]
+    cpc_1d, cpc_1w = changes["cpc_ma5"]
+
     lines = [
         "# US Market Fragility Monitor (Rolling 6 Months)",
         "",
-        f"> Last Updated: `{updated_utc}` | Latest Trading Day: `{latest['date'].strftime('%Y-%m-%d')}` | S&P 500: `{fmt(latest['sp500'])}`",
+        (
+            f"> Last Updated: `{updated_utc}` | Latest Trading Day: `{latest['date'].strftime('%Y-%m-%d')}` | "
+            f"S&P 500: `{fmt(latest['sp500'])}` (`1D {fmt_chg(spx_1d, '%', 2)}`, `1W {fmt_chg(spx_1w, '%', 2)}`)"
+        ),
         "",
         "## 1. Latest Indicator Snapshot",
         "",
-        "| Layer | Indicator | Latest Reading | Status |",
-        "| :--- | :--- | :--- | :--- |",
-        f"| Layer 1: Macro Regime | High Yield Credit Spread (HY OAS) | {fmt(latest['hy_oas'], '%')} | {get_status('hy_oas', latest['hy_oas'])} |",
-        f"| Layer 1: Macro Regime | 10-Year Real Yield (10Y TIPS) | {fmt(latest['tips_10y'], '%')} | {get_status('tips_10y', latest['tips_10y'])} |",
-        f"| Layer 2: Weekly Odds | CFTC Asset Mgr 52W COT Index | {fmt(latest['cftc_asset_mgr_cot52'], '', 1)} (Net {fmt(latest['cftc_asset_mgr_net'], '', 0)}) | {get_status('cot_am', latest['cftc_asset_mgr_cot52'])} |",
-        f"| Layer 2: Weekly Odds | CFTC Leveraged Fund 52W COT Index | {fmt(latest['cftc_lev_fund_cot52'], '', 1)} (Net {fmt(latest['cftc_lev_fund_net'], '', 0)}) | {get_status('cot_lev', latest['cftc_lev_fund_cot52'])} |",
-        f"| Layer 2: Weekly Odds | AAII Retail Bull-Bear Spread | {fmt(latest['aaii_spread'], '%')} (Bull {fmt(latest['aaii_bull'], '%', 1)} / Bear {fmt(latest['aaii_bear'], '%', 1)}) | {get_status('aaii_spread', latest['aaii_spread'])} |",
-        f"| Layer 3: Daily Triggers | VIX / VIX3M Term Structure | {fmt(latest['vix_vix3m'], '', 3)} (VIX {fmt(latest['vix'])} / VIX3M {fmt(latest['vix3m'])}) | {get_status('vix_vix3m', latest['vix_vix3m'])} |",
-        f"| Layer 3: Daily Triggers | CBOE SKEW Index | {fmt(latest['skew'])} | {get_status('skew', latest['skew'])} |",
-        f"| Layer 3: Daily Triggers | Equity Put/Call 5D MA (CPC) | {fmt(latest['cpc_ma5'], '', 3)} (Daily {fmt(latest['cpc'], '', 2)}) | {get_status('cpc_ma5', latest['cpc_ma5'])} |",
+        "| Layer | Indicator | Latest Reading | 1D Chg | 1W Chg | Status |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        f"| Layer 1: Macro Regime | High Yield Credit Spread (HY OAS) | {fmt(latest['hy_oas'], '%')} | {fmt_chg(hy_1d, ' bps', 0, 100)} | {fmt_chg(hy_1w, ' bps', 0, 100)} | {get_status('hy_oas', latest['hy_oas'])} |",
+        f"| Layer 1: Macro Regime | 10-Year Real Yield (10Y TIPS) | {fmt(latest['tips_10y'], '%')} | {fmt_chg(tips_1d, ' bps', 0, 100)} | {fmt_chg(tips_1w, ' bps', 0, 100)} | {get_status('tips_10y', latest['tips_10y'])} |",
+        f"| Layer 2: Weekly Odds | CFTC Asset Mgr 52W COT Index | {fmt(latest['cftc_asset_mgr_cot52'], '', 1)} (Net {fmt(latest['cftc_asset_mgr_net'], '', 0)}) | {fmt_chg(am_1d, ' pt', 1)} | {fmt_chg(am_1w, ' pt', 1)} | {get_status('cot_am', latest['cftc_asset_mgr_cot52'])} |",
+        f"| Layer 2: Weekly Odds | CFTC Leveraged Fund 52W COT Index | {fmt(latest['cftc_lev_fund_cot52'], '', 1)} (Net {fmt(latest['cftc_lev_fund_net'], '', 0)}) | {fmt_chg(lev_1d, ' pt', 1)} | {fmt_chg(lev_1w, ' pt', 1)} | {get_status('cot_lev', latest['cftc_lev_fund_cot52'])} |",
+        f"| Layer 2: Weekly Odds | AAII Retail Bull-Bear Spread | {fmt(latest['aaii_spread'], '%')} (Bull {fmt(latest['aaii_bull'], '%', 1)} / Bear {fmt(latest['aaii_bear'], '%', 1)}) | {fmt_chg(aaii_1d, ' pp', 1)} | {fmt_chg(aaii_1w, ' pp', 1)} | {get_status('aaii_spread', latest['aaii_spread'])} |",
+        f"| Layer 3: Daily Triggers | VIX / VIX3M Term Structure | {fmt(latest['vix_vix3m'], '', 3)} (VIX {fmt(latest['vix'])} / VIX3M {fmt(latest['vix3m'])}) | {fmt_chg(vixr_1d, '', 3)} | {fmt_chg(vixr_1w, '', 3)} | {get_status('vix_vix3m', latest['vix_vix3m'])} |",
+        f"| Layer 3: Daily Triggers | CBOE SKEW Index | {fmt(latest['skew'])} | {fmt_chg(skew_1d, '', 2)} | {fmt_chg(skew_1w, '', 2)} | {get_status('skew', latest['skew'])} |",
+        f"| Layer 3: Daily Triggers | Equity Put/Call 5D MA (CPC) | {fmt(latest['cpc_ma5'], '', 3)} (Daily {fmt(latest['cpc'], '', 2)}) | {fmt_chg(cpc_1d, '', 3)} | {fmt_chg(cpc_1w, '', 3)} | {get_status('cpc_ma5', latest['cpc_ma5'])} |",
+        "",
+        "*Note: `1D Chg` and `1W Chg` are computed from each indicator's native release series (5 trading days for daily metrics; latest vs. prior release for weekly CFTC/AAII).* ",
         "",
         "## 2. Rolling 6-Month Chart",
         "",
@@ -407,6 +455,19 @@ def main():
     print("5/5 Fetching AAII Retail Sentiment...")
     df_aaii = fetch_aaii_sentiment()
 
+    # Compute 1D / 1W changes from each indicator's native series
+    changes = {
+        "sp500": calc_pct_changes(df_mkt, "sp500"),
+        "hy_oas": calc_changes(df_hy, "hy_oas"),
+        "tips_10y": calc_changes(df_tips, "tips_10y"),
+        "cftc_am": calc_changes(df_cftc, "cftc_asset_mgr_cot52", is_weekly=True),
+        "cftc_lev": calc_changes(df_cftc, "cftc_lev_fund_cot52", is_weekly=True),
+        "aaii": calc_changes(df_aaii, "aaii_spread", is_weekly=True),
+        "vix_vix3m": calc_changes(df_mkt, "vix_vix3m"),
+        "skew": calc_changes(df_mkt, "skew"),
+        "cpc_ma5": calc_changes(df_cpc, "cpc_ma5"),
+    }
+
     # Merge onto S&P 500 trading calendar
     merged = normalize_dates(df_mkt)
     for sub in [df_hy, df_tips, df_cftc, df_cpc, df_aaii]:
@@ -422,8 +483,12 @@ def main():
 
     print("Generating 6-month chart and English DASHBOARD.md...")
     plot_dashboard(df_6m)
-    generate_dashboard_md(df_6m)
+    generate_dashboard_md(df_6m, changes)
     print(f"Done! Exported {len(df_6m)} trading days.")
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":
