@@ -1,6 +1,6 @@
 # US Market Fragility Monitor (Rolling 6 Months)
 
-> Last Updated: `2026-12-10 03:58 UTC` | Latest Trading Day: `2026-12-09` | S&P 500: `7258.07` (`1D +0.01%`, `1W -1.93%`)
+> Last Updated: `2026-12-10 11:07 UTC` | Latest Trading Day: `2026-12-09` | S&P 500: `7258.07` (`1D +0.01%`, `1W -1.93%`)
 
 ## 1. Latest Indicator Snapshot
 
