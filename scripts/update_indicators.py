@@ -192,15 +192,17 @@ def fetch_market_and_vol(start_date: str) -> pd.DataFrame:
         cboe_df = fetch_cboe_index_csv(url, col)
         if not cboe_df.empty:
             cboe_s = cboe_df.set_index("date")[col]
+            # Reindex onto ^GSPC trading dates so CBOE's longer/offset history never injects NaN sp500 rows
+            cboe_aligned = cboe_s.reindex(df.index)
             if col not in df.columns:
-                df[col] = cboe_s
+                df[col] = cboe_aligned
             else:
-                df[col] = df[col].combine_first(cboe_s)
+                df[col] = df[col].combine_first(cboe_aligned)
         elif col not in df.columns:
             print(f"[WARN] {col.upper()} unavailable from both Yahoo Finance and CBOE; filling NaN.")
             df[col] = np.nan
 
-    df = df.reset_index()
+    df = df.dropna(subset=["sp500"]).reset_index()
     df["vix_vix3m"] = df["vix"] / df["vix3m"]
     return normalize_dates(df)
 
@@ -509,8 +511,11 @@ def compute_short_vol_crowding(
     if "sp500" in out.columns and "vix" in out.columns:
         spx = pd.to_numeric(out["sp500"], errors="coerce")
         vix = pd.to_numeric(out["vix"], errors="coerce")
-        log_ret = np.log(spx / spx.shift(1))
-        out["spx_rv20"] = (log_ret.rolling(20).std() * np.sqrt(252) * 100.0).round(2)
+        # Compute RV strictly on valid S&P 500 closes so a single missing row never wipes rolling(20)
+        spx_valid = spx.dropna()
+        log_ret = np.log(spx_valid / spx_valid.shift(1))
+        rv20_valid = (log_ret.rolling(20, min_periods=20).std() * np.sqrt(252) * 100.0).round(2)
+        out["spx_rv20"] = rv20_valid.reindex(out.index).ffill()
         out["vrp_20d"] = (vix - out["spx_rv20"]).round(2)
         out["vrp_pct252"] = (
             out["vrp_20d"].rolling(window, min_periods=min_periods).rank(pct=True) * 100.0
@@ -1037,7 +1042,7 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         f"| Implied Correlation (COR3M) | {fmt(latest['cor3m'])} | {fmt_chg(cor3m_1d, '', 2)} | {fmt_chg(cor3m_1w, '', 2)} | {fmt(latest['cor3m_pct252'], '%', 1)} | {get_cor_status(latest['cor3m'], latest['cor3m_pct252'])} |",
         f"| CFTC VIX Futures COT (1170E1) | Net {fmt(latest['vix_cot_net'], '', 0)} | {fmt_chg(vcot_1d, ' pt', 1)} | {fmt_chg(vcot_1w, ' pt', 1)} | {fmt(latest['vix_cot_idx_52w'], '', 1)} | {get_vix_cot_status(latest['vix_cot_idx_52w'])} |",
         "",
-        "*Sign convention for CFTC VIX COT: `Net = Long - Short` for Leveraged Funds. Heavily **negative** net positioning means crowded **short VIX futures**, which maps to a **low** 52W COT index (`<= 10` → `🔴 Crowded Short VIX`). Low `COR1M/COR3M` (`<= 15th %ile`) flags crowded dispersion / short-index-vol trades; `VRP <= 0` flags realized volatility exceeding implied.*",
+        "*Sign convention for CFTC VIX COT: `Net = Long - Short` for Leveraged Funds. Heavily **negative** net positioning means crowded **short VIX futures**, which maps to a **low** 52W COT index (`<= 10` → `🔴 Crowded Short VIX`). Low `COR1M/COR3M` (`<= 15th %ile` or raw level `<= 15`) flags crowded dispersion / short-index-vol trades; `VRP <= 0` flags realized volatility exceeding implied.*",
         "",
         "## 4. Rolling 6-Month Charts",
         "",
