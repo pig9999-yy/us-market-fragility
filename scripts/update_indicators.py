@@ -6,6 +6,8 @@ import requests
 import numpy as np
 import pandas as pd
 import yfinance as yf
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 
@@ -41,6 +43,10 @@ CROSS_ASSET_SMA_SLOPE_LAG = 20
 CROSS_ASSET_MIN_PERIODS = 60
 CROSS_ASSET_PCT_THRESHOLD = 75.0
 CROSS_ASSET_MAX_STALE_DAYS = 14
+
+# Short-Vol Crowding Panel configuration
+SHORT_VOL_WINDOW = 252
+SHORT_VOL_MIN_PERIODS = 60
 
 os.makedirs("data", exist_ok=True)
 os.makedirs("charts", exist_ok=True)
@@ -139,22 +145,15 @@ def fetch_treasury_tips10() -> pd.DataFrame:
 
 
 def fetch_cboe_index_csv(url: str, col_name: str) -> pd.DataFrame:
-    """Fetch official CBOE daily index history CSV (VIX, VIX3M, VVIX, SKEW)."""
+    """Fetch official CBOE daily index history CSV (VIX, VIX3M, VVIX, SKEW, COR1M, COR3M)."""
     try:
         resp = requests.get(url, headers=HEADERS, timeout=30)
         resp.raise_for_status()
         df = pd.read_csv(io.StringIO(resp.text))
         df.columns = [c.strip().upper() for c in df.columns]
         date_col = "DATE" if "DATE" in df.columns else df.columns[0]
-        val_col = (
-            "CLOSE"
-            if "CLOSE" in df.columns
-            else (
-                "SKEW"
-                if "SKEW" in df.columns
-                else ("VVIX" if "VVIX" in df.columns else df.columns[-1])
-            )
-        )
+        preferred = ["CLOSE", "SKEW", "VVIX", "COR1M", "COR3M", col_name.upper()]
+        val_col = next((c for c in preferred if c in df.columns), df.columns[-1])
         sub = df[[date_col, val_col]].rename(columns={date_col: "date", val_col: col_name})
         sub[col_name] = pd.to_numeric(sub[col_name], errors="coerce")
         return normalize_dates(sub.dropna())
@@ -229,7 +228,6 @@ def fetch_fx_vol(
     if ref_date is None:
         ref_date = pd.Timestamp(datetime.now(timezone.utc).date())
 
-    # Primary: CBOE EuroCurrency Volatility Index (^EVZ)
     try:
         raw_evz = yf.download("^EVZ", start=start_date, progress=False, auto_adjust=False)
         df_evz = _extract_yf_close(raw_evz, "^EVZ", "fx_vol")
@@ -248,7 +246,6 @@ def fetch_fx_vol(
     except Exception as exc:
         print(f"[WARN] ^EVZ fetch failed ({exc}); falling back to EURUSD=X 20D realized volatility.")
 
-    # Fallback: Annualized 20-day realized volatility of EURUSD=X (%)
     try:
         raw_fx = yf.download("EURUSD=X", start=start_date, progress=False, auto_adjust=False)
         df_fx = _extract_yf_close(raw_fx, "EURUSD=X", "eurusd")
@@ -273,6 +270,75 @@ def fetch_cross_asset_vol(start_date: str, ref_date: pd.Timestamp | None = None)
     return df_move, df_fx, fx_source
 
 
+def fetch_implied_correlation(start_date: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fetch CBOE Implied Correlation indices (COR1M, COR3M): CBOE CSV first, Yahoo fallback."""
+    specs = [
+        (
+            "cor1m",
+            "https://cdn.cboe.com/api/global/us_indices/daily_prices/COR1M_History.csv",
+            "^COR1M",
+        ),
+        (
+            "cor3m",
+            "https://cdn.cboe.com/api/global/us_indices/daily_prices/COR3M_History.csv",
+            "^COR3M",
+        ),
+    ]
+    results = []
+    for col, cboe_url, yf_ticker in specs:
+        df = fetch_cboe_index_csv(cboe_url, col)
+        if df.empty:
+            try:
+                raw = yf.download(yf_ticker, start=start_date, progress=False, auto_adjust=False)
+                df = _extract_yf_close(raw, yf_ticker, col)
+                if not df.empty:
+                    print(f"[INFO] {col.upper()} fetched via Yahoo Finance fallback ({yf_ticker}).")
+            except Exception as exc:
+                print(f"[WARN] Yahoo Finance fallback failed for {yf_ticker}: {exc}")
+                df = pd.DataFrame(columns=["date", col])
+        if df.empty:
+            print(f"[WARN] {col.upper()} unavailable from both CBOE CSV and Yahoo Finance; filling NaN.")
+        results.append(df)
+    return results[0], results[1]
+
+
+def fetch_cftc_vix_cot() -> pd.DataFrame:
+    """Fetch CFTC TFF VIX Futures (Code 1170E1) Leveraged Funds net positioning.
+
+    Sign semantics:
+      - vix_cot_net = lev_money_positions_long - lev_money_positions_short
+      - Heavily NEGATIVE net position => crowded SHORT VIX futures
+      - Low 52W COT index (<= 10) => 🔴 Crowded Short VIX
+    """
+    url = "https://publicreporting.cftc.gov/resource/gpe5-46if.json"
+    params = {
+        "cftc_contract_market_code": "1170E1",
+        "$order": "report_date_as_yyyy_mm_dd DESC",
+        "$limit": 120,
+    }
+    try:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=30)
+        resp.raise_for_status()
+        payload = resp.json()
+        if not payload:
+            print("[WARN] CFTC VIX COT (1170E1) returned empty payload; filling NaN.")
+            return pd.DataFrame(columns=["date", "vix_cot_net", "vix_cot_idx_52w"])
+        df = pd.DataFrame(payload)
+        df["date"] = pd.to_datetime(df["report_date_as_yyyy_mm_dd"], errors="coerce")
+        for c in ["lev_money_positions_long", "lev_money_positions_short"]:
+            df[c] = pd.to_numeric(df[c], errors="coerce")
+        df = normalize_dates(df)
+        df["vix_cot_net"] = df["lev_money_positions_long"] - df["lev_money_positions_short"]
+        roll_min = df["vix_cot_net"].rolling(52, min_periods=20).min()
+        roll_max = df["vix_cot_net"].rolling(52, min_periods=20).max()
+        span = (roll_max - roll_min).replace(0.0, np.nan)
+        df["vix_cot_idx_52w"] = ((df["vix_cot_net"] - roll_min) / span * 100.0).round(1)
+        return df[["date", "vix_cot_net", "vix_cot_idx_52w"]]
+    except Exception as exc:
+        print(f"[WARN] CFTC VIX COT (1170E1) fetch failed: {exc}")
+        return pd.DataFrame(columns=["date", "vix_cot_net", "vix_cot_idx_52w"])
+
+
 def compute_panic_score(
     df: pd.DataFrame,
     weights: dict = PANIC_WEIGHTS,
@@ -280,19 +346,7 @@ def compute_panic_score(
     min_periods: int = PANIC_MIN_PERIODS,
     min_weight: float = PANIC_MIN_WEIGHT,
 ) -> pd.DataFrame:
-    """Compute a 0–10 composite Panic Score using rolling percentiles.
-
-    All components are oriented so higher values indicate higher panic/fear:
-      - vix: 1M implied volatility level
-      - vvix: volatility of volatility
-      - vix_vix3m: 1M/3M term structure inversion
-      - skew: OTM put-call tail skew
-      - cpc_ma5: 5D MA equity put/call capitulation proxy
-
-    When one or more series are temporarily missing, active weights are
-    renormalized cleanly so the score stays on a 0–10 scale. If total active
-    weight falls below `min_weight`, the score is set to NaN.
-    """
+    """Compute a 0–10 composite Panic Score using rolling percentiles."""
     out = df.copy()
     weighted_sum = pd.Series(0.0, index=out.index)
     active_weight = pd.Series(0.0, index=out.index)
@@ -341,13 +395,7 @@ def compute_cross_asset_stress(
     min_periods: int = CROSS_ASSET_MIN_PERIODS,
     pct_threshold: float = CROSS_ASSET_PCT_THRESHOLD,
 ) -> pd.DataFrame:
-    """Compute BofA-style Cross-Asset Volatility & Credit Resonance across 4 legs.
-
-    Legs: Equities (vix), Rates (move), FX (fx_vol), Credit (hy_oas).
-    A leg is flagged Stressed (1) on day t when EITHER:
-      - Rolling 252D percentile >= 75.0, OR
-      - Value > 200D SMA AND 200D SMA is rising (SMA200[t] > SMA200[t-20]).
-    """
+    """Compute BofA-style Cross-Asset Volatility & Credit Resonance across 4 legs."""
     out = df.copy()
     stress_sum = pd.Series(0.0, index=out.index)
     avail_count = pd.Series(0, index=out.index, dtype="int64")
@@ -390,6 +438,136 @@ def compute_cross_asset_stress(
     out["cross_asset_status"] = [
         format_cross_asset_status(s, n)
         for s, n in zip(out["cross_asset_stress_count"], out["cross_asset_available_legs"])
+    ]
+    return out
+
+
+def get_vrp_status(val: float, pct: float) -> str:
+    """Status badge for Volatility Risk Premium (VIX - SPX 20D RV)."""
+    if pd.isna(val):
+        return "⚪ N/A"
+    if val <= 0.0:
+        return "🔴 Negative / Realized > Implied"
+    if (pd.notna(pct) and pct <= 15.0) or val <= 2.0:
+        return "🟠 Thin Premium / Fragile"
+    if pd.notna(pct) and pct >= 85.0:
+        return "🟢 Rich Premium / Overpriced Fear"
+    return "⚪ Normal"
+
+
+def get_cor_status(val: float, pct: float) -> str:
+    """Status badge for CBOE Implied Correlation (COR1M / COR3M)."""
+    if pd.isna(val):
+        return "⚪ N/A"
+    if (pd.notna(pct) and pct <= 15.0) or val <= 15.0:
+        return "🟠 Crowded Dispersion"
+    if pd.notna(pct) and pct >= 85.0:
+        return "🔴 High Stress / Macro Lockstep"
+    return "⚪ Normal"
+
+
+def get_vix_cot_status(idx_52w: float) -> str:
+    """Status badge for CFTC VIX Futures Leveraged Funds 52W COT Index.
+
+    Low index (<= 10) corresponds to heavily NEGATIVE net position (crowded short VIX).
+    """
+    if pd.isna(idx_52w):
+        return "⚪ N/A"
+    if idx_52w <= 10.0:
+        return "🔴 Crowded Short VIX"
+    if idx_52w <= 25.0:
+        return "🟠 Heavy Short VIX"
+    if idx_52w >= 90.0:
+        return "🟢 Light Shorts / Washed Out"
+    return "⚪ Normal"
+
+
+def format_short_vol_status(crowded: float | int, available: float | int) -> str:
+    """Format short-vol crowding summary badge from (crowded_pillars, available_pillars)."""
+    if pd.isna(available) or int(available) == 0 or pd.isna(crowded):
+        return "⚪ N/A"
+    c = int(crowded)
+    n = int(available)
+    if c >= 3 or (n >= 2 and c == n):
+        return f"{c}/{n} 🔴 Extreme Crowding"
+    if c == 2:
+        return f"{c}/{n} 🟠 Elevated Crowding"
+    if c == 1:
+        return f"{c}/{n} 🟡 Watch"
+    return f"{c}/{n} 🟢 Calm"
+
+
+def compute_short_vol_crowding(
+    df: pd.DataFrame,
+    window: int = SHORT_VOL_WINDOW,
+    min_periods: int = SHORT_VOL_MIN_PERIODS,
+) -> pd.DataFrame:
+    """Compute Short-Vol Crowding metrics: VRP (20D), COR1M/COR3M %iles, and VIX COT flag."""
+    out = df.copy()
+
+    # 1. VRP = VIX - SPX 20D Annualized Realized Vol
+    if "sp500" in out.columns and "vix" in out.columns:
+        spx = pd.to_numeric(out["sp500"], errors="coerce")
+        vix = pd.to_numeric(out["vix"], errors="coerce")
+        log_ret = np.log(spx / spx.shift(1))
+        out["spx_rv20"] = (log_ret.rolling(20).std() * np.sqrt(252) * 100.0).round(2)
+        out["vrp_20d"] = (vix - out["spx_rv20"]).round(2)
+        out["vrp_pct252"] = (
+            out["vrp_20d"].rolling(window, min_periods=min_periods).rank(pct=True) * 100.0
+        ).round(1)
+    else:
+        out["spx_rv20"] = np.nan
+        out["vrp_20d"] = np.nan
+        out["vrp_pct252"] = np.nan
+
+    # 2. Implied Correlation (COR1M / COR3M) rolling 252D percentiles
+    for col in ["cor1m", "cor3m"]:
+        if col in out.columns:
+            s = pd.to_numeric(out[col], errors="coerce")
+            out[f"{col}_pct252"] = (
+                s.rolling(window, min_periods=min_periods).rank(pct=True) * 100.0
+            ).round(1)
+        else:
+            out[col] = np.nan
+            out[f"{col}_pct252"] = np.nan
+
+    # 3. Ensure VIX COT columns exist
+    for col in ["vix_cot_net", "vix_cot_idx_52w"]:
+        if col not in out.columns:
+            out[col] = np.nan
+
+    # Composite crowding count across the 3 pillars
+    vrp_avail = out["vrp_20d"].notna()
+    vrp_flag = (
+        (out["vrp_20d"] <= 0.0)
+        | (out["vrp_pct252"].notna() & (out["vrp_pct252"] <= 15.0))
+        | (out["vrp_20d"] <= 2.0)
+    )
+
+    cor_avail = out["cor1m"].notna() | out["cor3m"].notna()
+    cor1m_flag = (out["cor1m_pct252"].notna() & (out["cor1m_pct252"] <= 15.0)) | (out["cor1m"] <= 15.0)
+    cor3m_flag = (out["cor3m_pct252"].notna() & (out["cor3m_pct252"] <= 15.0)) | (out["cor3m"] <= 15.0)
+    cor_flag = np.where(out["cor1m"].notna(), cor1m_flag, cor3m_flag)
+
+    cot_avail = out["vix_cot_idx_52w"].notna()
+    cot_flag = out["vix_cot_idx_52w"] <= 10.0
+
+    avail_count = vrp_avail.astype(int) + cor_avail.astype(int) + cot_avail.astype(int)
+    crowded_count = (
+        np.where(vrp_avail, vrp_flag.astype(int), 0)
+        + np.where(cor_avail, pd.Series(cor_flag, index=out.index).astype(int), 0)
+        + np.where(cot_avail, cot_flag.astype(int), 0)
+    )
+
+    out["short_vol_available_pillars"] = avail_count
+    out["short_vol_crowding_count"] = pd.Series(
+        np.where(avail_count > 0, crowded_count, pd.NA),
+        index=out.index,
+        dtype="Int64",
+    )
+    out["short_vol_status"] = [
+        format_short_vol_status(c, n)
+        for c, n in zip(out["short_vol_crowding_count"], out["short_vol_available_pillars"])
     ]
     return out
 
@@ -463,7 +641,6 @@ def fetch_aaii_sentiment() -> pd.DataFrame:
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
         for c in ["aaii_bull", "aaii_neutral", "aaii_bear"]:
             df[c] = pd.to_numeric(df[c], errors="coerce")
-            # Use median instead of max to reliably detect decimal vs percentage format
             if df[c].dropna().median() <= 1.0:
                 df[c] = df[c] * 100.0
         df = df.dropna(subset=["date", "aaii_bull", "aaii_bear"])
@@ -556,7 +733,6 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
     fig, axes = plt.subplots(5, 1, figsize=(12, 16), sharex=True)
     plt.style.use("seaborn-v0_8-whitegrid")
 
-    # Panel 1: S&P 500 + VIX/VIX3M
     ax1 = axes[0]
     ax1.plot(df_6m["date"], df_6m["sp500"], color="#1f77b4", lw=1.8, label="S&P 500")
     ax1.set_ylabel("S&P 500", color="#1f77b4")
@@ -566,7 +742,6 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
     ax1_r.set_ylabel("VIX / VIX3M", color="#d62728")
     ax1.set_title("US Market Fragility Monitor (Rolling 6 Months)", fontsize=13, fontweight="bold")
 
-    # Panel 2: Macro Filters (HY OAS & 10Y Real Yield)
     ax2 = axes[1]
     if df_6m["hy_oas"].notna().any():
         ax2.plot(df_6m["date"], df_6m["hy_oas"], color="#2ca02c", lw=1.6, label="HY OAS (%)")
@@ -577,7 +752,6 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
         ax2_r.plot(df_6m["date"], df_6m["tips_10y"], color="#ff7f0e", lw=1.6, label="10Y Real Yield (%)")
     ax2_r.set_ylabel("10Y TIPS (%)", color="#ff7f0e")
 
-    # Panel 3: Weekly Positioning & Sentiment (CFTC COT 52W & AAII Spread)
     ax3 = axes[2]
     ax3.plot(df_6m["date"], df_6m["cftc_asset_mgr_cot52"], color="#17becf", lw=1.5, label="CFTC Asset Mgr 52W %")
     ax3.plot(df_6m["date"], df_6m["cftc_lev_fund_cot52"], color="#9467bd", lw=1.5, label="CFTC Lev Fund 52W %")
@@ -590,7 +764,6 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
         ax3_r.plot(df_6m["date"], df_6m["aaii_spread"], color="#8c564b", lw=1.2, alpha=0.8, label="AAII Spread (%)")
         ax3_r.set_ylabel("AAII Bull-Bear (%)", color="#8c564b")
 
-    # Panel 4: Options Tail Risk & Crowding (SKEW & CPC 5D MA)
     ax4 = axes[3]
     if df_6m["skew"].notna().any():
         ax4.plot(df_6m["date"], df_6m["skew"], color="#e377c2", lw=1.5, label="CBOE SKEW")
@@ -603,7 +776,6 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
         ax4_r.axhline(0.55, color="orange", ls=":", lw=1)
         ax4_r.set_ylabel("CPC 5D MA", color="#333333")
 
-    # Panel 5: Composite Panic Score (0–10) & VVIX
     ax5 = axes[4]
     if "panic_score" in df_6m.columns and df_6m["panic_score"].notna().any():
         ax5.plot(df_6m["date"], df_6m["panic_score"], color="#d62728", lw=1.8, label="Panic Score (0-10)")
@@ -631,7 +803,6 @@ def plot_cross_asset_chart(df_6m: pd.DataFrame, fx_source: str = "N/A") -> None:
     fig, axes = plt.subplots(3, 1, figsize=(12, 9.5), sharex=True)
     plt.style.use("seaborn-v0_8-whitegrid")
 
-    # Panel 1: Equities (VIX) vs Rates (MOVE)
     ax1 = axes[0]
     if "vix" in df_6m.columns and df_6m["vix"].notna().any():
         ax1.plot(df_6m["date"], df_6m["vix"], color="#1f77b4", lw=1.6, label="VIX (Equities)")
@@ -642,7 +813,6 @@ def plot_cross_asset_chart(df_6m: pd.DataFrame, fx_source: str = "N/A") -> None:
     ax1_r.set_ylabel("MOVE", color="#d62728")
     ax1.set_title("Cross-Asset Volatility & Credit Resonance (Rolling 6 Months)", fontsize=13, fontweight="bold")
 
-    # Panel 2: FX Volatility vs Credit (HY OAS)
     ax2 = axes[1]
     fx_label = f"FX Vol ({fx_source})" if fx_source and fx_source != "N/A" else "FX Vol"
     if "fx_vol" in df_6m.columns and df_6m["fx_vol"].notna().any():
@@ -653,7 +823,6 @@ def plot_cross_asset_chart(df_6m: pd.DataFrame, fx_source: str = "N/A") -> None:
         ax2_r.plot(df_6m["date"], df_6m["hy_oas"], color="#2ca02c", lw=1.6, label="HY OAS (%)")
     ax2_r.set_ylabel("HY OAS (%)", color="#2ca02c")
 
-    # Panel 3: Resonance Stress Count (0–4)
     ax3 = axes[2]
     if "cross_asset_stress_count" in df_6m.columns and df_6m["cross_asset_stress_count"].notna().any():
         sc = pd.to_numeric(df_6m["cross_asset_stress_count"], errors="coerce")
@@ -668,6 +837,76 @@ def plot_cross_asset_chart(df_6m: pd.DataFrame, fx_source: str = "N/A") -> None:
     axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
     fig.tight_layout()
     fig.savefig("charts/cross_asset_resonance.png", dpi=150)
+    plt.close(fig)
+
+
+def plot_short_vol_chart(df_6m: pd.DataFrame) -> None:
+    """Generate dedicated 3-panel Short-Vol Crowding chart (VRP, COR1M/3M, VIX COT)."""
+    fig, axes = plt.subplots(3, 1, figsize=(12, 9.5), sharex=True)
+    plt.style.use("seaborn-v0_8-whitegrid")
+
+    # Panel 1: VIX vs SPX 20D RV + VRP
+    ax1 = axes[0]
+    if "vix" in df_6m.columns and df_6m["vix"].notna().any():
+        ax1.plot(df_6m["date"], df_6m["vix"], color="#1f77b4", lw=1.6, label="VIX (Implied)")
+    if "spx_rv20" in df_6m.columns and df_6m["spx_rv20"].notna().any():
+        ax1.plot(df_6m["date"], df_6m["spx_rv20"], color="#ff7f0e", lw=1.4, ls="--", label="SPX 20D RV")
+    ax1.set_ylabel("Volatility (%)")
+    if ax1.get_legend_handles_labels()[0]:
+        ax1.legend(loc="upper left", fontsize=8)
+    ax1_r = ax1.twinx()
+    if "vrp_20d" in df_6m.columns and df_6m["vrp_20d"].notna().any():
+        ax1_r.fill_between(
+            df_6m["date"],
+            0,
+            df_6m["vrp_20d"],
+            where=df_6m["vrp_20d"] >= 0,
+            color="#2ca02c",
+            alpha=0.14,
+            interpolate=True,
+        )
+        ax1_r.fill_between(
+            df_6m["date"],
+            0,
+            df_6m["vrp_20d"],
+            where=df_6m["vrp_20d"] < 0,
+            color="#d62728",
+            alpha=0.22,
+            interpolate=True,
+        )
+        ax1_r.plot(df_6m["date"], df_6m["vrp_20d"], color="#2ca02c", lw=1.2, alpha=0.85, label="VRP (VIX-RV)")
+        ax1_r.axhline(0, color="#d62728", ls=":", lw=1)
+    ax1_r.set_ylabel("VRP (vol pts)", color="#2ca02c")
+    ax1.set_title("Short-Vol Crowding Panel (VRP / Implied Correlation / VIX Futures COT)", fontsize=13, fontweight="bold")
+
+    # Panel 2: Implied Correlation (COR1M / COR3M)
+    ax2 = axes[1]
+    if "cor1m" in df_6m.columns and df_6m["cor1m"].notna().any():
+        ax2.plot(df_6m["date"], df_6m["cor1m"], color="#9467bd", lw=1.6, label="COR1M (1M)")
+    if "cor3m" in df_6m.columns and df_6m["cor3m"].notna().any():
+        ax2.plot(df_6m["date"], df_6m["cor3m"], color="#17becf", lw=1.5, ls="--", label="COR3M (3M)")
+    ax2.axhline(15, color="#ff7f0e", ls=":", lw=1, alpha=0.8)
+    ax2.set_ylabel("Implied Correlation")
+    if ax2.get_legend_handles_labels()[0]:
+        ax2.legend(loc="upper left", fontsize=8)
+
+    # Panel 3: CFTC VIX Futures Leveraged Funds Net Position & 52W COT Index
+    ax3 = axes[2]
+    if "vix_cot_net" in df_6m.columns and df_6m["vix_cot_net"].notna().any():
+        colors = np.where(df_6m["vix_cot_net"] < 0, "#d62728", "#2ca02c")
+        ax3.bar(df_6m["date"], df_6m["vix_cot_net"], color=colors, alpha=0.35, width=1.0, label="Net Position")
+        ax3.axhline(0, color="black", lw=0.8, ls="--")
+    ax3.set_ylabel("VIX Net Contracts")
+    ax3_r = ax3.twinx()
+    if "vix_cot_idx_52w" in df_6m.columns and df_6m["vix_cot_idx_52w"].notna().any():
+        ax3_r.plot(df_6m["date"], df_6m["vix_cot_idx_52w"], color="#333333", lw=1.6, label="52W COT Index")
+        ax3_r.axhline(10, color="#d62728", ls=":", lw=1, alpha=0.8)
+        ax3_r.set_ylim(0, 100)
+    ax3_r.set_ylabel("52W COT Index (0–100)", color="#333333")
+
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    fig.tight_layout()
+    fig.savefig("charts/short_vol_crowding.png", dpi=150)
     plt.close(fig)
 
 
@@ -698,7 +937,7 @@ def calc_pct_changes(df: pd.DataFrame, col: str) -> tuple:
 
 
 def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "N/A") -> None:
-    """Generate English daily Markdown dashboard with Panic Score and Cross-Asset Resonance."""
+    """Generate English daily Markdown dashboard with Panic Score, Cross-Asset, and Short-Vol Crowding."""
     latest = df_6m.iloc[-1]
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -737,9 +976,14 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
     panic_1d, panic_1w = changes["panic_score"]
     move_1d, move_1w = changes["move"]
     fx_1d, fx_1w = changes["fx_vol"]
+    vrp_1d, vrp_1w = changes["vrp_20d"]
+    cor1m_1d, cor1m_1w = changes["cor1m"]
+    cor3m_1d, cor3m_1w = changes["cor3m"]
+    vcot_1d, vcot_1w = changes["vix_cot_idx"]
 
     panic_n = int(latest["panic_components"]) if "panic_components" in latest and pd.notna(latest["panic_components"]) else 0
     ca_status = latest["cross_asset_status"] if "cross_asset_status" in latest and pd.notna(latest["cross_asset_status"]) else "⚪ N/A"
+    sv_status = latest["short_vol_status"] if "short_vol_status" in latest and pd.notna(latest["short_vol_status"]) else "⚪ N/A"
     fx_label = f"FX Vol ({fx_source})" if fx_source and fx_source != "N/A" else "FX Vol (N/A)"
 
     lines = [
@@ -748,7 +992,7 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         (
             f"> Last Updated: `{updated_utc}` | Latest Trading Day: `{latest['date'].strftime('%Y-%m-%d')}` | "
             f"S&P 500: `{fmt(latest['sp500'])}` (`1D {fmt_chg(spx_1d, '%', 2)}`, `1W {fmt_chg(spx_1w, '%', 2)}`) | "
-            f"Panic Score: `{fmt(latest['panic_score'], ' / 10', 2)}` | Cross-Asset: `{ca_status}`"
+            f"Panic Score: `{fmt(latest['panic_score'], ' / 10', 2)}` | Cross-Asset: `{ca_status}` | Short-Vol: `{sv_status}`"
         ),
         "",
         "## 1. Latest Indicator Snapshot",
@@ -780,18 +1024,33 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         f"| FX | {fx_label} | {fmt(latest['fx_vol'])} | {fmt_chg(fx_1d, '', 2)} | {fmt_chg(fx_1w, '', 2)} | {fmt(latest['ca_fx_vol_pct252'], '%', 1)} | {fmt_vs_sma(latest['fx_vol'], latest['ca_fx_vol_sma200'])} | {fmt_leg_status(latest['ca_fx_vol_stressed'])} |",
         f"| Credit | HY OAS | {fmt(latest['hy_oas'], '%')} | {fmt_chg(hy_1d, ' bps', 0, 100)} | {fmt_chg(hy_1w, ' bps', 0, 100)} | {fmt(latest['ca_hy_oas_pct252'], '%', 1)} | {fmt_vs_sma(latest['hy_oas'], latest['ca_hy_oas_sma200'])} | {fmt_leg_status(latest['ca_hy_oas_stressed'])} |",
         "",
-        "*Resonance Rule: A leg is flagged **Stressed** when its rolling 252D percentile (`min_periods=60`) is `>= 75%` **OR** it trades above a rising 200D SMA (`value > SMA200` and `SMA200[t] > SMA200[t-20]`). Regimes: `4/4 🔴 Full Resonance`, `3/4 🟠 Broad Stress`, `2/4 🟡 Mixed`, `0–1/4 🟢 Calm` (scales to `x/N` when a leg is missing).*",
+        "*Resonance Rule: A leg is flagged **Stressed** when its rolling 252D percentile (`min_periods=60`) is `>= 75%` **OR** it trades above a rising 200D SMA (`value > SMA200` and `SMA200[t] > SMA200[t-20]`).*",
         "",
-        "## 3. Rolling 6-Month Charts",
+        "## 3. Short-Vol Crowding (VRP / Correlation / VIX COT)",
+        "",
+        f"**Current Crowding:** `{sv_status}`",
+        "",
+        "| Indicator | Latest Reading | 1D Chg | 1W Chg | 252D Pct / 52W Idx | Status |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- |",
+        f"| VRP (VIX - SPX 20D RV) | {fmt(latest['vrp_20d'], ' pts')} (RV {fmt(latest['spx_rv20'])}) | {fmt_chg(vrp_1d, '', 2)} | {fmt_chg(vrp_1w, '', 2)} | {fmt(latest['vrp_pct252'], '%', 1)} | {get_vrp_status(latest['vrp_20d'], latest['vrp_pct252'])} |",
+        f"| Implied Correlation (COR1M) | {fmt(latest['cor1m'])} | {fmt_chg(cor1m_1d, '', 2)} | {fmt_chg(cor1m_1w, '', 2)} | {fmt(latest['cor1m_pct252'], '%', 1)} | {get_cor_status(latest['cor1m'], latest['cor1m_pct252'])} |",
+        f"| Implied Correlation (COR3M) | {fmt(latest['cor3m'])} | {fmt_chg(cor3m_1d, '', 2)} | {fmt_chg(cor3m_1w, '', 2)} | {fmt(latest['cor3m_pct252'], '%', 1)} | {get_cor_status(latest['cor3m'], latest['cor3m_pct252'])} |",
+        f"| CFTC VIX Futures COT (1170E1) | Net {fmt(latest['vix_cot_net'], '', 0)} | {fmt_chg(vcot_1d, ' pt', 1)} | {fmt_chg(vcot_1w, ' pt', 1)} | {fmt(latest['vix_cot_idx_52w'], '', 1)} | {get_vix_cot_status(latest['vix_cot_idx_52w'])} |",
+        "",
+        "*Sign convention for CFTC VIX COT: `Net = Long - Short` for Leveraged Funds. Heavily **negative** net positioning means crowded **short VIX futures**, which maps to a **low** 52W COT index (`<= 10` → `🔴 Crowded Short VIX`). Low `COR1M/COR3M` (`<= 15th %ile`) flags crowded dispersion / short-index-vol trades; `VRP <= 0` flags realized volatility exceeding implied.*",
+        "",
+        "## 4. Rolling 6-Month Charts",
         "",
         "![6-Month Dashboard](charts/dashboard_6m.png)",
         "",
         "![Cross-Asset Volatility & Credit Resonance](charts/cross_asset_resonance.png)",
         "",
-        "## 4. Last 5 Trading Days",
+        "![Short-Vol Crowding Panel](charts/short_vol_crowding.png)",
         "",
-        "| Date | S&P 500 | VIX | VVIX | MOVE | FX Vol | VIX/VIX3M | SKEW | CPC | Panic | Resonance | HY OAS | 10Y TIPS |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "## 5. Last 5 Trading Days",
+        "",
+        "| Date | S&P 500 | VIX | VVIX | MOVE | FX Vol | VRP | COR1M | Panic | Resonance | HY OAS | 10Y TIPS |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
     for _, row in df_6m.tail(5).iloc[::-1].iterrows():
@@ -803,9 +1062,8 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         lines.append(
             f"| {row['date'].strftime('%Y-%m-%d')} | {fmt(row['sp500'])} | {fmt(row['vix'])} | "
             f"{fmt(row['vvix'])} | {fmt(row['move'])} | {fmt(row['fx_vol'])} | "
-            f"{fmt(row['vix_vix3m'], '', 3)} | {fmt(row['skew'])} | {fmt(row['cpc'], '', 2)} | "
-            f"{fmt(row['panic_score'], '', 2)} | {res_txt} | "
-            f"{fmt(row['hy_oas'], '%')} | {fmt(row['tips_10y'], '%')} |"
+            f"{fmt(row['vrp_20d'])} | {fmt(row['cor1m'])} | {fmt(row['panic_score'])} | "
+            f"{res_txt} | {fmt(row['hy_oas'], '%')} | {fmt(row['tips_10y'], '%')} |"
         )
 
     with open("DASHBOARD.md", "w", encoding="utf-8") as f:
@@ -816,33 +1074,39 @@ def main():
     today = datetime.now(timezone.utc).date()
     fetch_start = (today - timedelta(days=550)).strftime("%Y-%m-%d")
     six_months_ago = pd.Timestamp(today - timedelta(days=183))
+    ref_date = pd.Timestamp(today)
 
-    print("1/6 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
+    print("1/8 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
     df_mkt = fetch_market_and_vol(fetch_start)
 
-    print("2/6 Fetching Cross-Asset Volatility (^MOVE, ^EVZ -> EURUSD=X fallback)...")
-    ref_date = pd.Timestamp(today)
+    print("2/8 Fetching Cross-Asset Volatility (^MOVE, ^EVZ -> EURUSD=X fallback)...")
     df_move, df_fx, fx_source = fetch_cross_asset_vol(fetch_start, ref_date=ref_date)
 
-    print("3/6 Fetching Macro Data (HY OAS, 10Y TIPS)...")
+    print("3/8 Fetching Implied Correlation (COR1M / COR3M)...")
+    df_cor1m, df_cor3m = fetch_implied_correlation(fetch_start)
+
+    print("4/8 Fetching Macro Data (HY OAS, 10Y TIPS)...")
     df_hy = fetch_fred_series("BAMLH0A0HYM2", "hy_oas", fetch_start)
     df_tips = fetch_fred_series("DFII10", "tips_10y", fetch_start)
     if df_tips.empty:
         print("    Falling back to US Treasury official CSV for 10Y TIPS...")
         df_tips = fetch_treasury_tips10()
 
-    print("4/6 Fetching CFTC S&P 500 Futures Positioning...")
+    print("5/8 Fetching CFTC S&P 500 Futures Positioning...")
     df_cftc = fetch_cftc_sp500()
 
-    print("5/6 Fetching CBOE Equity Put/Call Ratio (CPC)...")
+    print("6/8 Fetching CFTC VIX Futures COT (1170E1)...")
+    df_vix_cot = fetch_cftc_vix_cot()
+
+    print("7/8 Fetching CBOE Equity Put/Call Ratio (CPC)...")
     df_cpc = fetch_cboe_cpc()
 
-    print("6/6 Fetching AAII Retail Sentiment...")
+    print("8/8 Fetching AAII Retail Sentiment...")
     df_aaii = fetch_aaii_sentiment()
 
     # Merge onto S&P 500 trading calendar
     merged = normalize_dates(df_mkt)
-    for sub in [df_move, df_fx, df_hy, df_tips, df_cftc, df_cpc, df_aaii]:
+    for sub in [df_move, df_fx, df_cor1m, df_cor3m, df_hy, df_tips, df_cftc, df_vix_cot, df_cpc, df_aaii]:
         if not sub.empty:
             merged = pd.merge_asof(merged, normalize_dates(sub), on="date", direction="backward")
         else:
@@ -855,9 +1119,10 @@ def main():
     else:
         merged["fx_vol_source"] = merged["fx_vol_source"].fillna(fx_source)
 
-    # Compute rolling 252D Panic Score and Cross-Asset Resonance on full ~550D history
+    # Compute rolling 252D Panic Score, Cross-Asset Resonance, and Short-Vol Crowding on full history
     merged = compute_panic_score(merged)
     merged = compute_cross_asset_stress(merged)
+    merged = compute_short_vol_crowding(merged)
 
     # Compute 1D / 1W changes from each indicator's native series
     changes = {
@@ -875,6 +1140,10 @@ def main():
         "panic_score": calc_changes(merged, "panic_score"),
         "move": calc_changes(df_move, "move"),
         "fx_vol": calc_changes(df_fx, "fx_vol"),
+        "vrp_20d": calc_changes(merged, "vrp_20d"),
+        "cor1m": calc_changes(df_cor1m, "cor1m"),
+        "cor3m": calc_changes(df_cor3m, "cor3m"),
+        "vix_cot_idx": calc_changes(df_vix_cot, "vix_cot_idx_52w", is_weekly=True),
     }
 
     df_6m = merged[merged["date"] >= six_months_ago].copy().reset_index(drop=True)
@@ -883,6 +1152,7 @@ def main():
     print("Generating 6-month charts and English DASHBOARD.md...")
     plot_dashboard(df_6m)
     plot_cross_asset_chart(df_6m, fx_source=fx_source)
+    plot_short_vol_chart(df_6m)
     generate_dashboard_md(df_6m, changes, fx_source=fx_source)
     print(f"Done! Exported {len(df_6m)} trading days.")
 
