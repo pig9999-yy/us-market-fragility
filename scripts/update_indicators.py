@@ -28,6 +28,20 @@ PANIC_WINDOW = 252
 PANIC_MIN_PERIODS = 60
 PANIC_MIN_WEIGHT = 0.50
 
+# Cross-Asset Volatility & Credit Resonance configuration (BofA-inspired)
+CROSS_ASSET_LEGS = {
+    "vix": "Equities (VIX)",
+    "move": "Rates (MOVE)",
+    "fx_vol": "FX Volatility",
+    "hy_oas": "Credit (HY OAS)",
+}
+CROSS_ASSET_WINDOW = 252
+CROSS_ASSET_SMA_WINDOW = 200
+CROSS_ASSET_SMA_SLOPE_LAG = 20
+CROSS_ASSET_MIN_PERIODS = 60
+CROSS_ASSET_PCT_THRESHOLD = 75.0
+CROSS_ASSET_MAX_STALE_DAYS = 14
+
 os.makedirs("data", exist_ok=True)
 os.makedirs("charts", exist_ok=True)
 
@@ -37,6 +51,29 @@ def normalize_dates(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.tz_localize(None).astype("datetime64[ns]")
     return df.dropna(subset=["date"]).sort_values("date").drop_duplicates(subset=["date"], keep="last")
+
+
+def _extract_yf_close(raw: pd.DataFrame, ticker: str, col_name: str) -> pd.DataFrame:
+    """Safely extract a single ticker's Close series from a yfinance DataFrame."""
+    if raw is None or raw.empty:
+        return pd.DataFrame(columns=["date", col_name])
+    if isinstance(raw.columns, pd.MultiIndex):
+        if "Close" not in raw.columns.get_level_values(0):
+            return pd.DataFrame(columns=["date", col_name])
+        close_df = raw["Close"]
+        if ticker in close_df.columns:
+            s = close_df[ticker]
+        else:
+            return pd.DataFrame(columns=["date", col_name])
+    else:
+        if "Close" in raw.columns:
+            s = raw["Close"]
+        elif ticker in raw.columns:
+            s = raw[ticker]
+        else:
+            return pd.DataFrame(columns=["date", col_name])
+    out = pd.DataFrame({"date": raw.index, col_name: pd.to_numeric(s, errors="coerce")})
+    return normalize_dates(out.dropna(subset=[col_name]))
 
 
 def fetch_fred_series(series_id: str, col_name: str, start_date: str) -> pd.DataFrame:
@@ -169,6 +206,73 @@ def fetch_market_and_vol(start_date: str) -> pd.DataFrame:
     return normalize_dates(df)
 
 
+def fetch_move_index(start_date: str) -> pd.DataFrame:
+    """Fetch ICE BofA MOVE Index (^MOVE) via Yahoo Finance."""
+    try:
+        raw = yf.download("^MOVE", start=start_date, progress=False, auto_adjust=False)
+        df = _extract_yf_close(raw, "^MOVE", "move")
+        if df.empty:
+            print("[WARN] ^MOVE returned empty data; filling NaN.")
+        return df
+    except Exception as exc:
+        print(f"[WARN] ^MOVE fetch failed: {exc}")
+        return pd.DataFrame(columns=["date", "move"])
+
+
+def fetch_fx_vol(
+    start_date: str,
+    ref_date: pd.Timestamp | None = None,
+    min_history: int = CROSS_ASSET_MIN_PERIODS,
+    max_stale_days: int = CROSS_ASSET_MAX_STALE_DAYS,
+) -> tuple[pd.DataFrame, str]:
+    """Fetch FX volatility proxy: ^EVZ first, fallback to annualized 20D RV of EURUSD=X."""
+    if ref_date is None:
+        ref_date = pd.Timestamp(datetime.now(timezone.utc).date())
+
+    # Primary: CBOE EuroCurrency Volatility Index (^EVZ)
+    try:
+        raw_evz = yf.download("^EVZ", start=start_date, progress=False, auto_adjust=False)
+        df_evz = _extract_yf_close(raw_evz, "^EVZ", "fx_vol")
+        if not df_evz.empty:
+            latest_dt = df_evz["date"].max()
+            is_fresh = (ref_date - latest_dt).days <= max_stale_days
+            if len(df_evz) >= min_history and is_fresh:
+                df_evz["fx_vol_source"] = "EVZ"
+                return df_evz[["date", "fx_vol", "fx_vol_source"]], "EVZ"
+            print(
+                f"[WARN] ^EVZ insufficient/stale ({len(df_evz)} rows, latest {latest_dt.strftime('%Y-%m-%d')}); "
+                "falling back to EURUSD=X 20D realized volatility."
+            )
+        else:
+            print("[WARN] ^EVZ returned empty data; falling back to EURUSD=X 20D realized volatility.")
+    except Exception as exc:
+        print(f"[WARN] ^EVZ fetch failed ({exc}); falling back to EURUSD=X 20D realized volatility.")
+
+    # Fallback: Annualized 20-day realized volatility of EURUSD=X (%)
+    try:
+        raw_fx = yf.download("EURUSD=X", start=start_date, progress=False, auto_adjust=False)
+        df_fx = _extract_yf_close(raw_fx, "EURUSD=X", "eurusd")
+        if not df_fx.empty:
+            log_ret = np.log(df_fx["eurusd"] / df_fx["eurusd"].shift(1))
+            df_fx["fx_vol"] = (log_ret.rolling(20).std() * np.sqrt(252) * 100.0).round(2)
+            df_fx = df_fx.dropna(subset=["fx_vol"])
+            if not df_fx.empty:
+                df_fx["fx_vol_source"] = "EURUSD_RV20"
+                return normalize_dates(df_fx[["date", "fx_vol", "fx_vol_source"]]), "EURUSD_RV20"
+        print("[WARN] EURUSD=X returned insufficient data for realized volatility.")
+    except Exception as exc:
+        print(f"[WARN] EURUSD=X fallback fetch failed: {exc}")
+
+    return pd.DataFrame(columns=["date", "fx_vol", "fx_vol_source"]), "N/A"
+
+
+def fetch_cross_asset_vol(start_date: str, ref_date: pd.Timestamp | None = None) -> tuple[pd.DataFrame, pd.DataFrame, str]:
+    """Fetch cross-asset volatility series (^MOVE and FX vol proxy)."""
+    df_move = fetch_move_index(start_date)
+    df_fx, fx_source = fetch_fx_vol(start_date, ref_date=ref_date)
+    return df_move, df_fx, fx_source
+
+
 def compute_panic_score(
     df: pd.DataFrame,
     weights: dict = PANIC_WEIGHTS,
@@ -211,6 +315,82 @@ def compute_panic_score(
     )
     out["panic_score"] = np.round(score, 2)
     out["panic_components"] = active_count
+    return out
+
+
+def format_cross_asset_status(stressed: float | int, available: float | int) -> str:
+    """Format cross-asset resonance status label from (stressed_legs, available_legs)."""
+    if pd.isna(available) or int(available) == 0 or pd.isna(stressed):
+        return "⚪ N/A"
+    s = int(stressed)
+    n = int(available)
+    if s >= 4 or (n >= 2 and s == n):
+        return f"{s}/{n} 🔴 Full Resonance"
+    if s == 3 or (n == 3 and s == 2):
+        return f"{s}/{n} 🟠 Broad Stress"
+    if s == 2:
+        return f"{s}/{n} 🟡 Mixed"
+    return f"{s}/{n} 🟢 Calm"
+
+
+def compute_cross_asset_stress(
+    df: pd.DataFrame,
+    window: int = CROSS_ASSET_WINDOW,
+    sma_window: int = CROSS_ASSET_SMA_WINDOW,
+    slope_lag: int = CROSS_ASSET_SMA_SLOPE_LAG,
+    min_periods: int = CROSS_ASSET_MIN_PERIODS,
+    pct_threshold: float = CROSS_ASSET_PCT_THRESHOLD,
+) -> pd.DataFrame:
+    """Compute BofA-style Cross-Asset Volatility & Credit Resonance across 4 legs.
+
+    Legs: Equities (vix), Rates (move), FX (fx_vol), Credit (hy_oas).
+    A leg is flagged Stressed (1) on day t when EITHER:
+      - Rolling 252D percentile >= 75.0, OR
+      - Value > 200D SMA AND 200D SMA is rising (SMA200[t] > SMA200[t-20]).
+    """
+    out = df.copy()
+    stress_sum = pd.Series(0.0, index=out.index)
+    avail_count = pd.Series(0, index=out.index, dtype="int64")
+
+    for col in CROSS_ASSET_LEGS:
+        pct_col = f"ca_{col}_pct252"
+        sma_col = f"ca_{col}_sma200"
+        flag_col = f"ca_{col}_stressed"
+        if col not in out.columns:
+            out[pct_col] = np.nan
+            out[sma_col] = np.nan
+            out[flag_col] = pd.Series(pd.NA, index=out.index, dtype="Int64")
+            continue
+
+        s = pd.to_numeric(out[col], errors="coerce")
+        pct = (s.rolling(window, min_periods=min_periods).rank(pct=True) * 100.0).round(1)
+        sma = s.rolling(sma_window, min_periods=min_periods).mean().round(2)
+        sma_rising = sma > sma.shift(slope_lag)
+
+        leg_eval_available = pct.notna() | sma.notna()
+        stressed = (pct >= pct_threshold) | ((s > sma) & sma_rising)
+
+        out[pct_col] = pct
+        out[sma_col] = sma
+        out[flag_col] = pd.Series(
+            np.where(leg_eval_available, stressed.astype(int), pd.NA),
+            index=out.index,
+            dtype="Int64",
+        )
+
+        stress_sum = stress_sum + np.where(leg_eval_available, stressed.astype(float), 0.0)
+        avail_count = avail_count + leg_eval_available.astype(int)
+
+    out["cross_asset_available_legs"] = avail_count
+    out["cross_asset_stress_count"] = pd.Series(
+        np.where(avail_count > 0, stress_sum.astype(int), pd.NA),
+        index=out.index,
+        dtype="Int64",
+    )
+    out["cross_asset_status"] = [
+        format_cross_asset_status(s, n)
+        for s, n in zip(out["cross_asset_stress_count"], out["cross_asset_available_legs"])
+    ]
     return out
 
 
@@ -446,6 +626,51 @@ def plot_dashboard(df_6m: pd.DataFrame) -> None:
     plt.close(fig)
 
 
+def plot_cross_asset_chart(df_6m: pd.DataFrame, fx_source: str = "N/A") -> None:
+    """Generate dedicated 3-panel BofA-style Cross-Asset Volatility & Credit Resonance chart."""
+    fig, axes = plt.subplots(3, 1, figsize=(12, 9.5), sharex=True)
+    plt.style.use("seaborn-v0_8-whitegrid")
+
+    # Panel 1: Equities (VIX) vs Rates (MOVE)
+    ax1 = axes[0]
+    if "vix" in df_6m.columns and df_6m["vix"].notna().any():
+        ax1.plot(df_6m["date"], df_6m["vix"], color="#1f77b4", lw=1.6, label="VIX (Equities)")
+    ax1.set_ylabel("VIX", color="#1f77b4")
+    ax1_r = ax1.twinx()
+    if "move" in df_6m.columns and df_6m["move"].notna().any():
+        ax1_r.plot(df_6m["date"], df_6m["move"], color="#d62728", lw=1.5, alpha=0.9, label="MOVE (Rates)")
+    ax1_r.set_ylabel("MOVE", color="#d62728")
+    ax1.set_title("Cross-Asset Volatility & Credit Resonance (Rolling 6 Months)", fontsize=13, fontweight="bold")
+
+    # Panel 2: FX Volatility vs Credit (HY OAS)
+    ax2 = axes[1]
+    fx_label = f"FX Vol ({fx_source})" if fx_source and fx_source != "N/A" else "FX Vol"
+    if "fx_vol" in df_6m.columns and df_6m["fx_vol"].notna().any():
+        ax2.plot(df_6m["date"], df_6m["fx_vol"], color="#9467bd", lw=1.6, label=fx_label)
+    ax2.set_ylabel(fx_label, color="#9467bd")
+    ax2_r = ax2.twinx()
+    if "hy_oas" in df_6m.columns and df_6m["hy_oas"].notna().any():
+        ax2_r.plot(df_6m["date"], df_6m["hy_oas"], color="#2ca02c", lw=1.6, label="HY OAS (%)")
+    ax2_r.set_ylabel("HY OAS (%)", color="#2ca02c")
+
+    # Panel 3: Resonance Stress Count (0–4)
+    ax3 = axes[2]
+    if "cross_asset_stress_count" in df_6m.columns and df_6m["cross_asset_stress_count"].notna().any():
+        sc = pd.to_numeric(df_6m["cross_asset_stress_count"], errors="coerce")
+        ax3.fill_between(df_6m["date"], 0, sc, step="post", color="#d62728", alpha=0.22, label="Stressed Legs")
+        ax3.step(df_6m["date"], sc, where="post", color="#d62728", lw=1.8)
+        ax3.axhline(3, color="#ff7f0e", ls="--", lw=1, alpha=0.8)
+        ax3.axhline(4, color="#d62728", ls=":", lw=1, alpha=0.8)
+    ax3.set_ylim(0, 4.25)
+    ax3.set_yticks([0, 1, 2, 3, 4])
+    ax3.set_ylabel("Stressed Legs (0–4)")
+
+    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m"))
+    fig.tight_layout()
+    fig.savefig("charts/cross_asset_resonance.png", dpi=150)
+    plt.close(fig)
+
+
 def calc_changes(df: pd.DataFrame, col: str, is_weekly: bool = False) -> tuple:
     """Compute (1D change, 1W change) from each indicator's native series."""
     if df.empty or col not in df.columns:
@@ -472,8 +697,8 @@ def calc_pct_changes(df: pd.DataFrame, col: str) -> tuple:
     return (pct_1d, pct_1w)
 
 
-def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict) -> None:
-    """Generate English daily Markdown dashboard with 1D and 1W changes."""
+def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "N/A") -> None:
+    """Generate English daily Markdown dashboard with Panic Score and Cross-Asset Resonance."""
     latest = df_6m.iloc[-1]
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
 
@@ -487,18 +712,35 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict) -> None:
         sign = "+" if v > 0 else ""
         return f"{sign}{v:.{decimals}f}{suffix}"
 
+    def fmt_leg_status(flag) -> str:
+        if pd.isna(flag):
+            return "⚪ N/A"
+        return "🔴 Stressed" if int(flag) == 1 else "🟢 Calm"
+
+    def fmt_vs_sma(val, sma, decimals=2):
+        if pd.isna(val) or pd.isna(sma):
+            return "N/A"
+        rel = "Above" if val > sma else "Below"
+        return f"{rel} ({sma:.{decimals}f})"
+
     spx_1d, spx_1w = changes["sp500"]
     hy_1d, hy_1w = changes["hy_oas"]
     tips_1d, tips_1w = changes["tips_10y"]
     am_1d, am_1w = changes["cftc_am"]
     lev_1d, lev_1w = changes["cftc_lev"]
     aaii_1d, aaii_1w = changes["aaii"]
+    vix_1d, vix_1w = changes["vix"]
     vixr_1d, vixr_1w = changes["vix_vix3m"]
     vvix_1d, vvix_1w = changes["vvix"]
     skew_1d, skew_1w = changes["skew"]
     cpc_1d, cpc_1w = changes["cpc_ma5"]
     panic_1d, panic_1w = changes["panic_score"]
+    move_1d, move_1w = changes["move"]
+    fx_1d, fx_1w = changes["fx_vol"]
+
     panic_n = int(latest["panic_components"]) if "panic_components" in latest and pd.notna(latest["panic_components"]) else 0
+    ca_status = latest["cross_asset_status"] if "cross_asset_status" in latest and pd.notna(latest["cross_asset_status"]) else "⚪ N/A"
+    fx_label = f"FX Vol ({fx_source})" if fx_source and fx_source != "N/A" else "FX Vol (N/A)"
 
     lines = [
         "# US Market Fragility Monitor (Rolling 6 Months)",
@@ -506,7 +748,7 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict) -> None:
         (
             f"> Last Updated: `{updated_utc}` | Latest Trading Day: `{latest['date'].strftime('%Y-%m-%d')}` | "
             f"S&P 500: `{fmt(latest['sp500'])}` (`1D {fmt_chg(spx_1d, '%', 2)}`, `1W {fmt_chg(spx_1w, '%', 2)}`) | "
-            f"Panic Score: `{fmt(latest['panic_score'], ' / 10', 2)}`"
+            f"Panic Score: `{fmt(latest['panic_score'], ' / 10', 2)}` | Cross-Asset: `{ca_status}`"
         ),
         "",
         "## 1. Latest Indicator Snapshot",
@@ -527,21 +769,42 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict) -> None:
         "*Note: `1D Chg` and `1W Chg` are computed from each indicator's native release series (5 trading days for daily metrics; latest vs. prior release for weekly CFTC/AAII).*  ",
         "*Panic Score (0–10): Rolling 252-trading-day percentile (`min_periods=60`) weighted average of VIX (25%), VVIX (20%), VIX/VIX3M (25%), SKEW (15%), and CPC 5D MA (15%). Missing series are reweighted cleanly when at least 50% of total weight is available.*",
         "",
-        "## 2. Rolling 6-Month Chart",
+        "## 2. Cross-Asset Volatility & Credit Resonance (BofA-Style)",
+        "",
+        f"**Current Regime:** `{ca_status}` | **FX Vol Proxy Source:** `{fx_source}`",
+        "",
+        "| Asset Leg | Indicator | Latest | 1D Chg | 1W Chg | 252D Pct | vs 200D SMA | Leg Status |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        f"| Equities | VIX | {fmt(latest['vix'])} | {fmt_chg(vix_1d, '', 2)} | {fmt_chg(vix_1w, '', 2)} | {fmt(latest['ca_vix_pct252'], '%', 1)} | {fmt_vs_sma(latest['vix'], latest['ca_vix_sma200'])} | {fmt_leg_status(latest['ca_vix_stressed'])} |",
+        f"| Rates | MOVE | {fmt(latest['move'])} | {fmt_chg(move_1d, '', 2)} | {fmt_chg(move_1w, '', 2)} | {fmt(latest['ca_move_pct252'], '%', 1)} | {fmt_vs_sma(latest['move'], latest['ca_move_sma200'])} | {fmt_leg_status(latest['ca_move_stressed'])} |",
+        f"| FX | {fx_label} | {fmt(latest['fx_vol'])} | {fmt_chg(fx_1d, '', 2)} | {fmt_chg(fx_1w, '', 2)} | {fmt(latest['ca_fx_vol_pct252'], '%', 1)} | {fmt_vs_sma(latest['fx_vol'], latest['ca_fx_vol_sma200'])} | {fmt_leg_status(latest['ca_fx_vol_stressed'])} |",
+        f"| Credit | HY OAS | {fmt(latest['hy_oas'], '%')} | {fmt_chg(hy_1d, ' bps', 0, 100)} | {fmt_chg(hy_1w, ' bps', 0, 100)} | {fmt(latest['ca_hy_oas_pct252'], '%', 1)} | {fmt_vs_sma(latest['hy_oas'], latest['ca_hy_oas_sma200'])} | {fmt_leg_status(latest['ca_hy_oas_stressed'])} |",
+        "",
+        "*Resonance Rule: A leg is flagged **Stressed** when its rolling 252D percentile (`min_periods=60`) is `>= 75%` **OR** it trades above a rising 200D SMA (`value > SMA200` and `SMA200[t] > SMA200[t-20]`). Regimes: `4/4 🔴 Full Resonance`, `3/4 🟠 Broad Stress`, `2/4 🟡 Mixed`, `0–1/4 🟢 Calm` (scales to `x/N` when a leg is missing).*",
+        "",
+        "## 3. Rolling 6-Month Charts",
         "",
         "![6-Month Dashboard](charts/dashboard_6m.png)",
         "",
-        "## 3. Last 5 Trading Days",
+        "![Cross-Asset Volatility & Credit Resonance](charts/cross_asset_resonance.png)",
         "",
-        "| Date | S&P 500 | VIX | VVIX | VIX/VIX3M | SKEW | CPC | Panic (0-10) | HY OAS | 10Y TIPS |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "## 4. Last 5 Trading Days",
+        "",
+        "| Date | S&P 500 | VIX | VVIX | MOVE | FX Vol | VIX/VIX3M | SKEW | CPC | Panic | Resonance | HY OAS | 10Y TIPS |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
     for _, row in df_6m.tail(5).iloc[::-1].iterrows():
+        res_txt = (
+            f"{int(row['cross_asset_stress_count'])}/{int(row['cross_asset_available_legs'])}"
+            if pd.notna(row["cross_asset_stress_count"]) and pd.notna(row["cross_asset_available_legs"])
+            else "N/A"
+        )
         lines.append(
             f"| {row['date'].strftime('%Y-%m-%d')} | {fmt(row['sp500'])} | {fmt(row['vix'])} | "
-            f"{fmt(row['vvix'])} | {fmt(row['vix_vix3m'], '', 3)} | {fmt(row['skew'])} | "
-            f"{fmt(row['cpc'], '', 2)} | {fmt(row['panic_score'], '', 2)} | "
+            f"{fmt(row['vvix'])} | {fmt(row['move'])} | {fmt(row['fx_vol'])} | "
+            f"{fmt(row['vix_vix3m'], '', 3)} | {fmt(row['skew'])} | {fmt(row['cpc'], '', 2)} | "
+            f"{fmt(row['panic_score'], '', 2)} | {res_txt} | "
             f"{fmt(row['hy_oas'], '%')} | {fmt(row['tips_10y'], '%')} |"
         )
 
@@ -554,28 +817,32 @@ def main():
     fetch_start = (today - timedelta(days=550)).strftime("%Y-%m-%d")
     six_months_ago = pd.Timestamp(today - timedelta(days=183))
 
-    print("1/5 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
+    print("1/6 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
     df_mkt = fetch_market_and_vol(fetch_start)
 
-    print("2/5 Fetching Macro Data (HY OAS, 10Y TIPS)...")
+    print("2/6 Fetching Cross-Asset Volatility (^MOVE, ^EVZ -> EURUSD=X fallback)...")
+    ref_date = pd.Timestamp(today)
+    df_move, df_fx, fx_source = fetch_cross_asset_vol(fetch_start, ref_date=ref_date)
+
+    print("3/6 Fetching Macro Data (HY OAS, 10Y TIPS)...")
     df_hy = fetch_fred_series("BAMLH0A0HYM2", "hy_oas", fetch_start)
     df_tips = fetch_fred_series("DFII10", "tips_10y", fetch_start)
     if df_tips.empty:
         print("    Falling back to US Treasury official CSV for 10Y TIPS...")
         df_tips = fetch_treasury_tips10()
 
-    print("3/5 Fetching CFTC S&P 500 Futures Positioning...")
+    print("4/6 Fetching CFTC S&P 500 Futures Positioning...")
     df_cftc = fetch_cftc_sp500()
 
-    print("4/5 Fetching CBOE Equity Put/Call Ratio (CPC)...")
+    print("5/6 Fetching CBOE Equity Put/Call Ratio (CPC)...")
     df_cpc = fetch_cboe_cpc()
 
-    print("5/5 Fetching AAII Retail Sentiment...")
+    print("6/6 Fetching AAII Retail Sentiment...")
     df_aaii = fetch_aaii_sentiment()
 
     # Merge onto S&P 500 trading calendar
     merged = normalize_dates(df_mkt)
-    for sub in [df_hy, df_tips, df_cftc, df_cpc, df_aaii]:
+    for sub in [df_move, df_fx, df_hy, df_tips, df_cftc, df_cpc, df_aaii]:
         if not sub.empty:
             merged = pd.merge_asof(merged, normalize_dates(sub), on="date", direction="backward")
         else:
@@ -583,8 +850,14 @@ def main():
                 if col != "date":
                     merged[col] = np.nan
 
-    # Compute rolling 252D Panic Score on full ~550D history before 6M slice
+    if "fx_vol_source" not in merged.columns:
+        merged["fx_vol_source"] = fx_source
+    else:
+        merged["fx_vol_source"] = merged["fx_vol_source"].fillna(fx_source)
+
+    # Compute rolling 252D Panic Score and Cross-Asset Resonance on full ~550D history
     merged = compute_panic_score(merged)
+    merged = compute_cross_asset_stress(merged)
 
     # Compute 1D / 1W changes from each indicator's native series
     changes = {
@@ -594,19 +867,23 @@ def main():
         "cftc_am": calc_changes(df_cftc, "cftc_asset_mgr_cot52", is_weekly=True),
         "cftc_lev": calc_changes(df_cftc, "cftc_lev_fund_cot52", is_weekly=True),
         "aaii": calc_changes(df_aaii, "aaii_spread", is_weekly=True),
+        "vix": calc_changes(df_mkt, "vix"),
         "vix_vix3m": calc_changes(df_mkt, "vix_vix3m"),
         "vvix": calc_changes(df_mkt, "vvix"),
         "skew": calc_changes(df_mkt, "skew"),
         "cpc_ma5": calc_changes(df_cpc, "cpc_ma5"),
         "panic_score": calc_changes(merged, "panic_score"),
+        "move": calc_changes(df_move, "move"),
+        "fx_vol": calc_changes(df_fx, "fx_vol"),
     }
 
     df_6m = merged[merged["date"] >= six_months_ago].copy().reset_index(drop=True)
     df_6m.to_csv("data/market_indicators_6m.csv", index=False)
 
-    print("Generating 6-month chart and English DASHBOARD.md...")
+    print("Generating 6-month charts and English DASHBOARD.md...")
     plot_dashboard(df_6m)
-    generate_dashboard_md(df_6m, changes)
+    plot_cross_asset_chart(df_6m, fx_source=fx_source)
+    generate_dashboard_md(df_6m, changes, fx_source=fx_source)
     print(f"Done! Exported {len(df_6m)} trading days.")
 
 
