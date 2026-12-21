@@ -1,6 +1,6 @@
 # US Market Fragility Monitor (Rolling 6 Months)
 
-> Last Updated: `2026-12-20 12:18 UTC` | Latest Trading Day: `2026-12-18` | S&P 500: `7301.33` (`1D +1.46%`, `1W +3.33%`) | Panic Score: `4.28 / 10` | Cross-Asset: `3/4 🟠 Broad Stress` | Short-Vol: `2/3 🟠 Elevated Crowding`
+> Last Updated: `2026-12-21 13:56 UTC` | Latest Trading Day: `2026-12-18` | S&P 500: `7301.33` (`1D +1.46%`, `1W +3.33%`) | Panic Score: `4.28 / 10` | Cross-Asset: `3/4 🟠 Broad Stress` | Short-Vol: `2/3 🟠 Elevated Crowding`
 
 ## 1. Latest Indicator Snapshot
 
@@ -28,7 +28,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Equities | VIX | 17.39 | -2.99 | -5.86 | 48.6% | Below (18.94) | 🟢 Calm |
 | Rates | MOVE | 87.04 | -0.80 | -0.55 | 72.6% | Above (82.94) | 🔴 Stressed |
-| FX | FX Vol (EURUSD_RV20) | 7.05 | +0.17 | +1.24 | 80.6% | Above (5.23) | 🔴 Stressed |
+| FX | FX Vol (EURUSD_RV20) | 7.05 | -0.01 | +1.06 | 80.6% | Above (5.23) | 🔴 Stressed |
 | Credit | HY OAS | 3.71% | -18 bps | -5 bps | 96.6% | Above (3.00) | 🔴 Stressed |
 
 *Resonance Rule: A leg is flagged **Stressed** when its rolling 252D percentile (`min_periods=60`) is `>= 75%` **OR** it trades above a rising 200D SMA (`value > SMA200` and `SMA200[t] > SMA200[t-20]`).*
