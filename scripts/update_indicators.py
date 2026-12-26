@@ -1,3 +1,7 @@
+
+update_indicators.py
+
+100%
 import io
 import os
 import time
@@ -47,6 +51,12 @@ CROSS_ASSET_MAX_STALE_DAYS = 14
 # Short-Vol Crowding Panel configuration
 SHORT_VOL_WINDOW = 252
 SHORT_VOL_MIN_PERIODS = 60
+
+# Volatility-Weighted CBOE Total P/C (short-term options flow)
+TOTAL_PC_URL = "https://cdn.cboe.com/resources/options/volume_and_call_put_ratios/totalpc.csv"
+TOTAL_PC_CACHE_PATH = os.path.join("data", "cboe_totalpc_cache.csv")
+VOL_WEIGHTED_PC_WINDOW = 252
+VOL_WEIGHTED_PC_MIN_PERIODS = 60
 
 os.makedirs("data", exist_ok=True)
 os.makedirs("charts", exist_ok=True)
@@ -339,6 +349,110 @@ def fetch_cftc_vix_cot() -> pd.DataFrame:
     except Exception as exc:
         print(f"[WARN] CFTC VIX COT (1170E1) fetch failed: {exc}")
         return pd.DataFrame(columns=["date", "vix_cot_net", "vix_cot_idx_52w"])
+
+
+def fetch_cboe_total_pc(
+    url: str = TOTAL_PC_URL,
+    cache_path: str = TOTAL_PC_CACHE_PATH,
+    retries: int = 2,
+    timeout: int = 25,
+) -> tuple[pd.DataFrame, str]:
+    """Fetch CBOE Total Put/Call Ratio (totalpc.csv) with retries and local CSV cache fallback.
+
+    Never raises: returns (DataFrame[['date', 'total_pc']], source_label) where
+    source_label is one of {'live', 'cache', 'unavailable'}.
+    """
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=timeout)
+            resp.raise_for_status()
+            lines = resp.text.splitlines()
+            header_idx = next(
+                (i for i, line in enumerate(lines) if line.strip().upper().startswith("DATE")),
+                0,
+            )
+            raw = pd.read_csv(io.StringIO("\n".join(lines[header_idx:])))
+            raw.columns = [str(c).strip() for c in raw.columns]
+            col_map = {c.upper(): c for c in raw.columns}
+            date_col = col_map.get("DATE", raw.columns[0])
+            ratio_col = (
+                col_map.get("P/C RATIO")
+                or next((orig for k, orig in col_map.items() if "P/C" in k or "RATIO" in k), None)
+                or raw.columns[-1]
+            )
+            df = pd.DataFrame({
+                "date": pd.to_datetime(raw[date_col], errors="coerce"),
+                "total_pc": pd.to_numeric(raw[ratio_col], errors="coerce"),
+            })
+            df = normalize_dates(df.dropna(subset=["date", "total_pc"]))
+            if df.empty:
+                raise ValueError("Parsed CBOE totalpc.csv has 0 valid rows")
+
+            cache_dir = os.path.dirname(cache_path)
+            if cache_dir:
+                os.makedirs(cache_dir, exist_ok=True)
+            df.to_csv(cache_path, index=False)
+            return df, "live"
+        except Exception as exc:
+            print(f"[WARN] CBOE Total P/C attempt {attempt}/{retries} failed: {exc}")
+            if attempt < retries:
+                time.sleep(2 * attempt)
+
+    if os.path.exists(cache_path):
+        try:
+            cached = pd.read_csv(cache_path)
+            cached["date"] = pd.to_datetime(cached["date"], errors="coerce")
+            cached["total_pc"] = pd.to_numeric(cached["total_pc"], errors="coerce")
+            cached = normalize_dates(cached.dropna(subset=["date", "total_pc"]))
+            if not cached.empty:
+                print(f"[WARN] Using cached CBOE Total P/C ({len(cached)} rows) from {cache_path}.")
+                return cached, "cache"
+        except Exception as exc:
+            print(f"[WARN] Failed to load CBOE Total P/C cache {cache_path}: {exc}")
+
+    print("[WARN] CBOE Total P/C unavailable and no cache found; continuing with N/A.")
+    return pd.DataFrame(columns=["date", "total_pc"]), "unavailable"
+
+
+def compute_vol_weighted_total_pc(
+    df: pd.DataFrame,
+    window: int = VOL_WEIGHTED_PC_WINDOW,
+    min_periods: int = VOL_WEIGHTED_PC_MIN_PERIODS,
+) -> pd.DataFrame:
+    """Compute short-term Volatility-Weighted CBOE Total P/C (Total P/C * VIX).
+
+    Adds:
+      - vw_pc_raw: Total P/C * VIX
+      - vw_pc_ma5: 5D SMA of vw_pc_raw (reduces single-day 0DTE / half-day distortion)
+      - vw_pc_pct252: 252D rolling percentile (0–100) of vw_pc_ma5
+    """
+    out = df.copy()
+    if "total_pc" in out.columns and "vix" in out.columns:
+        tpc = pd.to_numeric(out["total_pc"], errors="coerce")
+        vix = pd.to_numeric(out["vix"], errors="coerce")
+        out["vw_pc_raw"] = (tpc * vix).round(2)
+        out["vw_pc_ma5"] = out["vw_pc_raw"].rolling(5, min_periods=3).mean().round(2)
+        out["vw_pc_pct252"] = (
+            out["vw_pc_ma5"].rolling(window, min_periods=min_periods).rank(pct=True) * 100.0
+        ).round(1)
+    else:
+        out["vw_pc_raw"] = np.nan
+        out["vw_pc_ma5"] = np.nan
+        out["vw_pc_pct252"] = np.nan
+    return out
+
+
+def get_vol_weighted_pc_status(val: float, pct: float) -> str:
+    """Status badge for short-term Volatility-Weighted CBOE Total P/C (5D SMA)."""
+    if pd.isna(val):
+        return "⚪ N/A"
+    if pd.notna(pct) and pct >= 85.0:
+        return "🔴 Extreme Fear / Heavy Hedging (短期)"
+    if pd.notna(pct) and pct >= 70.0:
+        return "🟠 Elevated Fear (短期)"
+    if pd.notna(pct) and pct <= 15.0:
+        return "🟡 Complacent / Low Protection (短期)"
+    return "⚪ Normal (短期)"
 
 
 def compute_panic_score(
@@ -941,7 +1055,12 @@ def calc_pct_changes(df: pd.DataFrame, col: str) -> tuple:
     return (pct_1d, pct_1w)
 
 
-def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "N/A") -> None:
+def generate_dashboard_md(
+    df_6m: pd.DataFrame,
+    changes: dict,
+    fx_source: str = "N/A",
+    total_pc_source: str = "N/A",
+) -> None:
     """Generate English daily Markdown dashboard with Panic Score, Cross-Asset, and Short-Vol Crowding."""
     latest = df_6m.iloc[-1]
     updated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -978,6 +1097,7 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
     vvix_1d, vvix_1w = changes["vvix"]
     skew_1d, skew_1w = changes["skew"]
     cpc_1d, cpc_1w = changes["cpc_ma5"]
+    vwpc_1d, vwpc_1w = changes["vw_pc_ma5"]
     panic_1d, panic_1w = changes["panic_score"]
     move_1d, move_1w = changes["move"]
     fx_1d, fx_1w = changes["fx_vol"]
@@ -1013,10 +1133,12 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         f"| Layer 3: Daily Triggers | CBOE VVIX (Vol of Vol) | {fmt(latest['vvix'])} | {fmt_chg(vvix_1d, '', 2)} | {fmt_chg(vvix_1w, '', 2)} | {get_status('vvix', latest['vvix'])} |",
         f"| Layer 3: Daily Triggers | CBOE SKEW Index | {fmt(latest['skew'])} | {fmt_chg(skew_1d, '', 2)} | {fmt_chg(skew_1w, '', 2)} | {get_status('skew', latest['skew'])} |",
         f"| Layer 3: Daily Triggers | Equity Put/Call 5D MA (CPC) | {fmt(latest['cpc_ma5'], '', 3)} (Daily {fmt(latest['cpc'], '', 2)}) | {fmt_chg(cpc_1d, '', 3)} | {fmt_chg(cpc_1w, '', 3)} | {get_status('cpc_ma5', latest['cpc_ma5'])} |",
+        f"| Layer 3: Daily Triggers | Vol-Weighted Total P/C (短期 / 易受0DTE与半日市失真) | 5D SMA {fmt(latest['vw_pc_ma5'], '', 2)} (Raw {fmt(latest['vw_pc_raw'], '', 2)} / 252D {fmt(latest['vw_pc_pct252'], '%', 1)}) | {fmt_chg(vwpc_1d, '', 2)} | {fmt_chg(vwpc_1w, '', 2)} | {get_vol_weighted_pc_status(latest['vw_pc_ma5'], latest['vw_pc_pct252'])} |",
         f"| Layer 3: Composite | Panic Score (0–10) | {fmt(latest['panic_score'], '', 2)} ({panic_n}/5 active) | {fmt_chg(panic_1d, '', 2)} | {fmt_chg(panic_1w, '', 2)} | {get_status('panic_score', latest['panic_score'])} |",
         "",
         "*Note: `1D Chg` and `1W Chg` are computed from each indicator's native release series (5 trading days for daily metrics; latest vs. prior release for weekly CFTC/AAII).*  ",
-        "*Panic Score (0–10): Rolling 252-trading-day percentile (`min_periods=60`) weighted average of VIX (25%), VVIX (20%), VIX/VIX3M (25%), SKEW (15%), and CPC 5D MA (15%). Missing series are reweighted cleanly when at least 50% of total weight is available.*",
+        "*Panic Score (0–10): Rolling 252-trading-day percentile (`min_periods=60`) weighted average of VIX (25%), VVIX (20%), VIX/VIX3M (25%), SKEW (15%), and CPC 5D MA (15%). Missing series are reweighted cleanly when at least 50% of total weight is available.*  ",
+        f"*Vol-Weighted Total P/C (短期 / 易受0DTE与半日市失真): `CBOE Total P/C × VIX`, smoothed with 5D SMA and ranked via 252D rolling percentile (`min_periods=60`); source: `{total_pc_source}` (local cache fallback at `data/cboe_totalpc_cache.csv`).*",
         "",
         "## 2. Cross-Asset Volatility & Credit Resonance (BofA-Style)",
         "",
@@ -1054,8 +1176,8 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         "",
         "## 5. Last 5 Trading Days",
         "",
-        "| Date | S&P 500 | VIX | VVIX | MOVE | FX Vol | VRP | COR1M | Panic | Resonance | HY OAS | 10Y TIPS |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
+        "| Date | S&P 500 | VIX | VVIX | MOVE | FX Vol | VRP | COR1M | VW Total P/C | Panic | Resonance | HY OAS | 10Y TIPS |",
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |",
     ]
 
     for _, row in df_6m.tail(5).iloc[::-1].iterrows():
@@ -1067,8 +1189,8 @@ def generate_dashboard_md(df_6m: pd.DataFrame, changes: dict, fx_source: str = "
         lines.append(
             f"| {row['date'].strftime('%Y-%m-%d')} | {fmt(row['sp500'])} | {fmt(row['vix'])} | "
             f"{fmt(row['vvix'])} | {fmt(row['move'])} | {fmt(row['fx_vol'])} | "
-            f"{fmt(row['vrp_20d'])} | {fmt(row['cor1m'])} | {fmt(row['panic_score'])} | "
-            f"{res_txt} | {fmt(row['hy_oas'], '%')} | {fmt(row['tips_10y'], '%')} |"
+            f"{fmt(row['vrp_20d'])} | {fmt(row['cor1m'])} | {fmt(row['vw_pc_ma5'])} | "
+            f"{fmt(row['panic_score'])} | {res_txt} | {fmt(row['hy_oas'], '%')} | {fmt(row['tips_10y'], '%')} |"
         )
 
     with open("DASHBOARD.md", "w", encoding="utf-8") as f:
@@ -1081,37 +1203,40 @@ def main():
     six_months_ago = pd.Timestamp(today - timedelta(days=183))
     ref_date = pd.Timestamp(today)
 
-    print("1/8 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
+    print("1/9 Fetching S&P 500 & Volatility Indices (Yahoo + CBOE)...")
     df_mkt = fetch_market_and_vol(fetch_start)
 
-    print("2/8 Fetching Cross-Asset Volatility (^MOVE, ^EVZ -> EURUSD=X fallback)...")
+    print("2/9 Fetching Cross-Asset Volatility (^MOVE, ^EVZ -> EURUSD=X fallback)...")
     df_move, df_fx, fx_source = fetch_cross_asset_vol(fetch_start, ref_date=ref_date)
 
-    print("3/8 Fetching Implied Correlation (COR1M / COR3M)...")
+    print("3/9 Fetching Implied Correlation (COR1M / COR3M)...")
     df_cor1m, df_cor3m = fetch_implied_correlation(fetch_start)
 
-    print("4/8 Fetching Macro Data (HY OAS, 10Y TIPS)...")
+    print("4/9 Fetching Macro Data (HY OAS, 10Y TIPS)...")
     df_hy = fetch_fred_series("BAMLH0A0HYM2", "hy_oas", fetch_start)
     df_tips = fetch_fred_series("DFII10", "tips_10y", fetch_start)
     if df_tips.empty:
         print("    Falling back to US Treasury official CSV for 10Y TIPS...")
         df_tips = fetch_treasury_tips10()
 
-    print("5/8 Fetching CFTC S&P 500 Futures Positioning...")
+    print("5/9 Fetching CFTC S&P 500 Futures Positioning...")
     df_cftc = fetch_cftc_sp500()
 
-    print("6/8 Fetching CFTC VIX Futures COT (1170E1)...")
+    print("6/9 Fetching CFTC VIX Futures COT (1170E1)...")
     df_vix_cot = fetch_cftc_vix_cot()
 
-    print("7/8 Fetching CBOE Equity Put/Call Ratio (CPC)...")
+    print("7/9 Fetching CBOE Equity Put/Call Ratio (CPC)...")
     df_cpc = fetch_cboe_cpc()
 
-    print("8/8 Fetching AAII Retail Sentiment...")
+    print("8/9 Fetching CBOE Total Put/Call Ratio (totalpc.csv)...")
+    df_total_pc, total_pc_source = fetch_cboe_total_pc()
+
+    print("9/9 Fetching AAII Retail Sentiment...")
     df_aaii = fetch_aaii_sentiment()
 
     # Merge onto S&P 500 trading calendar
     merged = normalize_dates(df_mkt)
-    for sub in [df_move, df_fx, df_cor1m, df_cor3m, df_hy, df_tips, df_cftc, df_vix_cot, df_cpc, df_aaii]:
+    for sub in [df_move, df_fx, df_cor1m, df_cor3m, df_hy, df_tips, df_cftc, df_vix_cot, df_cpc, df_total_pc, df_aaii]:
         if not sub.empty:
             merged = pd.merge_asof(merged, normalize_dates(sub), on="date", direction="backward")
         else:
@@ -1124,10 +1249,13 @@ def main():
     else:
         merged["fx_vol_source"] = merged["fx_vol_source"].fillna(fx_source)
 
-    # Compute rolling 252D Panic Score, Cross-Asset Resonance, and Short-Vol Crowding on full history
+    merged["total_pc_source"] = total_pc_source
+
+    # Compute derived metrics on full ~550D history before 6M slice
     merged = compute_panic_score(merged)
     merged = compute_cross_asset_stress(merged)
     merged = compute_short_vol_crowding(merged)
+    merged = compute_vol_weighted_total_pc(merged)
 
     # Compute 1D / 1W changes from each indicator's native series
     changes = {
@@ -1142,6 +1270,7 @@ def main():
         "vvix": calc_changes(df_mkt, "vvix"),
         "skew": calc_changes(df_mkt, "skew"),
         "cpc_ma5": calc_changes(df_cpc, "cpc_ma5"),
+        "vw_pc_ma5": calc_changes(merged, "vw_pc_ma5"),
         "panic_score": calc_changes(merged, "panic_score"),
         "move": calc_changes(df_move, "move"),
         "fx_vol": calc_changes(df_fx, "fx_vol"),
@@ -1158,7 +1287,7 @@ def main():
     plot_dashboard(df_6m)
     plot_cross_asset_chart(df_6m, fx_source=fx_source)
     plot_short_vol_chart(df_6m)
-    generate_dashboard_md(df_6m, changes, fx_source=fx_source)
+    generate_dashboard_md(df_6m, changes, fx_source=fx_source, total_pc_source=total_pc_source)
     print(f"Done! Exported {len(df_6m)} trading days.")
 
 
