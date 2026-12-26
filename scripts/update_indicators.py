@@ -1,7 +1,3 @@
-
-update_indicators.py
-
-100%
 import io
 import os
 import time
