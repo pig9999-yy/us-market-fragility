@@ -1,6 +1,6 @@
 # US Market Fragility Monitor (Rolling 6 Months)
 
-> Last Updated: `2026-12-26 02:46 UTC` | Latest Trading Day: `2026-12-24` | S&P 500: `7430.93` (`1D +0.71%`, `1W +3.26%`) | Panic Score: `2.32 / 10` | Cross-Asset: `2/4 🟡 Mixed` | Short-Vol: `2/3 🟠 Elevated Crowding`
+> Last Updated: `2026-12-26 08:10 UTC` | Latest Trading Day: `2026-12-24` | S&P 500: `7430.93` (`1D +0.71%`, `1W +3.26%`) | Panic Score: `2.32 / 10` | Cross-Asset: `2/4 🟡 Mixed` | Short-Vol: `2/3 🟠 Elevated Crowding`
 
 ## 1. Latest Indicator Snapshot
 
@@ -10,7 +10,7 @@
 | Layer 1: Macro Regime | 10-Year Real Yield (10Y TIPS) | 2.86% | -1 bps | +9 bps | 🔴 High Yield Pressure |
 | Layer 2: Weekly Odds | CFTC Asset Mgr 52W COT Index | 12.1 (Net 899685) | — | +5.0 pt | 🟢 Room to Add |
 | Layer 2: Weekly Odds | CFTC Leveraged Fund 52W COT Index | 39.0 (Net -376183) | — | -56.0 pt | ⚪ Neutral |
-| Layer 2: Weekly Odds | AAII Retail Bull-Bear Spread | N/A (Bull N/A / Bear N/A) | — | — | ⚪ N/A |
+| Layer 2: Weekly Odds | AAII Retail Bull-Bear Spread | -1.39% (Bull 38.0% / Bear 39.3%) | — | -3.6 pp | ⚪ Neutral |
 | Layer 3: Daily Triggers | VIX / VIX3M Term Structure | 0.792 (VIX 14.82 / VIX3M 18.71) | -0.026 | -0.134 | 🟡 Extreme Complacency |
 | Layer 3: Daily Triggers | CBOE VVIX (Vol of Vol) | 79.12 | -2.41 | -13.87 | 🟢 Calm |
 | Layer 3: Daily Triggers | CBOE SKEW Index | 152.37 | -2.43 | +11.36 | 🔴 Heavy Tail Hedging |
